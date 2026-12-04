@@ -222,6 +222,7 @@ CLAUDE.local.md
 .claude/.last_*
 .claude/checkpoints/
 .claude/shell-snapshots/
+.claude/worktrees/
 .opencode/local/
 opencode.local.json
 .codex/auth.json
