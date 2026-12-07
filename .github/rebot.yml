@@ -4,3 +4,6 @@ version: 1
 agent: claude-code
 provider: anthropic
 model: claude-sonnet-5-5
+commands:
+  # Same check as `pixi run lint`, without needing the pixi environment.
+  lint: { run: "pipx run --spec 'ruff>=0.8' ruff check src tests" }
