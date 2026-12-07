@@ -1,0 +1,28 @@
+# Copy this file to .github/workflows/rebot.yml on the default branch of a
+# repository that uses rebot. Its permissions are the ceiling for everything a
+# job does there. Do not rename the file or the inputs.
+name: rebot
+run-name: rebot ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Job envelope (JSON)
+        required: true
+      tag:
+        description: Correlation tag
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  run:
+    uses: grAItools/rebot/.github/workflows/worker.yml@v1
+    with:
+      job: ${{ inputs.job }}
+    secrets:
+      LLM_API_KEY: ${{ secrets.REBOT_LLM_API_KEY }}
