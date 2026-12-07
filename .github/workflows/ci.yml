@@ -119,7 +119,10 @@ jobs:
   # the e2e subtree builds too.
   fortran-intel:
     name: fortran (intel ifx)
-    runs-on: ubuntu-latest
+    # Pinned explicitly (not ubuntu-latest) so the OS image cannot drift
+    # underneath CI: this job installs ifx and netcdf-c through the image's
+    # apt, outside the pixi lock.
+    runs-on: ubuntu-26.04
     env:
       # Where the ifx-built netcdf-fortran wrapper is installed; its
       # netcdf-fortran.pc is what preserf's pkg_check_modules discovers.
@@ -150,7 +153,8 @@ jobs:
         # compiler lane stays reproducible. v1.6.3+ is required for oneAPI
         # 2025.x: Intel dropped the classic C/C++ compiler in 2024.0, so the
         # apt package is intel-oneapi-compiler-dpcpp-cpp (not -and-cpp-classic).
-        uses: fortran-lang/setup-fortran@v1.9.1
+        # v1.11.0+ is required on Ubuntu 26.04, which no longer ships apt-key.
+        uses: fortran-lang/setup-fortran@v1.11.0
         id: setup-fortran
         with:
           compiler: intel
