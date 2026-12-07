@@ -15,12 +15,17 @@
 # Usage:  make PREFIX=/path/to/prefix
 
 # --- knobs --------------------------------------------------------------------
-# NB these are simple `:=` assignments, not `?=`: an activated conda/pixi env
-# exports BUILD (the build triple) and PREFIX (the env root), and make lets an
+# NB these are simple `:=` assignments, not `?=`: conda tooling exports BUILD
+# (the build triple) and PREFIX (an environment root), and make lets an
 # environment variable win over a `?=` default — which would silently redirect
 # the output dir or the module search. Command-line overrides (make PREFIX=...)
 # still win over `:=`, so run.sh passes PREFIX that way.
 PREFIX     := prefix
+# PREFIX here is private to this Makefile, so keep it away from child processes:
+# conda's pkg-config wrapper searches $PREFIX for .pc files, and GNU make >= 4.4
+# passes command-line variables to $(shell ...). Without this, the netcdf link
+# flags below come out empty.
+unexport PREFIX
 PRESERF    := preserf
 PKG_CONFIG := pkg-config
 BUILDDIR   := build

@@ -552,6 +552,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `examples/laplacian/make/Makefile`: `make PREFIX=…` links again under GNU
+  make 4.4 and later in a conda/pixi environment; `PREFIX` no longer reaches
+  `pkg-config`, which had left the netcdf link flags empty.
 - `src/preserf/fortran` (runtime): both private `require_fits_int32`
   guards now check both bounds, so a below-the-lower-bound value (for
   example a `fs_Option` verbosity of −2⁴⁰ under a 64-bit default-integer

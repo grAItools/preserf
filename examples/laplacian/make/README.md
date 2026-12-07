@@ -58,8 +58,14 @@ every step matches.
 
 ## A note on conda/pixi environments
 
-An activated conda/pixi env exports `BUILD` (the build triple) and `PREFIX`
-(the env root). `make` lets an environment variable override a `?=` default, so
-the Makefile uses plain `:=` for its directory/prefix variables (a command-line
+Conda tooling exports `BUILD` (the build triple) and `PREFIX` (an environment
+root). `make` lets an environment variable override a `?=` default, so the
+Makefile uses plain `:=` for its directory/prefix variables (a command-line
 `make PREFIX=…` still wins) and guards against a `PREFIX` that doesn't actually
 contain the installed modules.
+
+The Makefile also does `unexport PREFIX`. Conda's `pkg-config` is a wrapper that
+searches `$PREFIX` for `.pc` files, and GNU make 4.4 and later passes
+command-line variables to `$(shell …)`. If `make PREFIX=…` reached `pkg-config`,
+it would not find netcdf and the link would fail with undefined references. Keep
+this in mind when adapting the recipe to your own Makefile.
