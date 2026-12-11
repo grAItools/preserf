@@ -39,8 +39,10 @@ Resolved: conda-forge `libnetcdf >= 4.10.1` ships netcdf-c's codec
 plugins under `$CONDA_PREFIX/lib/hdf5/plugin`. `pixi.toml` floors
 `libnetcdf >= 4.10.1` (with `hdf5 >= 2` and `libgfortran5 < 15` to
 keep the solve coherent on the existing HDF5-2.x / gfortran-14
-stack) and sets `HDF5_PLUGIN_PATH` in `[activation.env]`. The
-deflate path (`nf90_def_var_deflate`) already records the standard
+stack) and exports `HDF5_PLUGIN_PATH` from an `[activation]` script
+(`activation.sh`), so the shell expands `$CONDA_PREFIX` at
+activation time. The deflate path (`nf90_def_var_deflate`) already
+records the standard
 `zlib` Zarr codec on nczarr-v2, so no separate filter-API call is
 needed. See ADR 0014.
 

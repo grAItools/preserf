@@ -5,8 +5,9 @@ Unblocked: the NCZarr codec plugins resolve in the pixi environment. Recipe
 (`lib__nch5deflate.so`, `lib__nczhdf5filters.so`, …) under
 `$CONDA_PREFIX/lib/hdf5/plugin`; `pixi.toml` floors `libnetcdf >= 4.10.1` (with
 `hdf5 >= 2` and `libgfortran5 < 15` to keep the solve coherent on the existing
-HDF5-2.x / gfortran-14 stack) and sets `HDF5_PLUGIN_PATH =
-$CONDA_PREFIX/lib/hdf5/plugin` in `[activation.env]`. See ADR 0014.
+HDF5-2.x / gfortran-14 stack) and exports `HDF5_PLUGIN_PATH =
+$CONDA_PREFIX/lib/hdf5/plugin` from an `[activation]` script (`activation.sh`),
+so the shell expands `$CONDA_PREFIX` at activation time. See ADR 0014.
 
 ## 1. Unblock verification
 
