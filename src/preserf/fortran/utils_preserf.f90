@@ -1475,12 +1475,15 @@ contains
       ! short system-temp base (independent of the output directory's length),
       ! so a deeply nested but legal output path can never push the probe path
       ! past PATH_MAX and spuriously fail the probe; it falls back to the output
-      ! directory only if the temp base is unusable (see
-      ! preserf_make_probe_tmpdir). Because the probe no longer depends on the
-      ! output directory's shape, it runs for EVERY write + nczarr-v2 +
-      ! compression init — no directory value (empty, blank-padded, …) can
-      ! bypass it, and the real open still emits its own specific error for a
-      ! bad output directory. The capability verdict (codec present or not) is a
+      ! directory only if the temp base is unusable, and that fallback is
+      ! tolerant (never aborts) so this routine always returns a classified
+      ! outcome (see preserf_make_probe_tmpdir). Because the probe no longer
+      ! depends on the output directory's shape, the caller runs it for every
+      ! write + nczarr-v2 + compression init whose directory is non-empty — a
+      ! blank-padded directory still runs the probe (the real open resolves it to
+      ! the CWD and writes there), while a zero-length directory is excluded by
+      ! the caller so it gets the real open's specific "requires a non-empty
+      ! directory" error. The capability verdict (codec present or not) is a
       ! property of the netcdf-c runtime, independent of where the probe writes.
       call preserf_make_probe_tmpdir(directory, tmpdir, made)
       if (.not. made) then
