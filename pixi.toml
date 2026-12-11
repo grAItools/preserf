@@ -14,8 +14,8 @@ python = ">=3.12"
 # netcdf-c codec plugins (`lib__nch5deflate.so`, `lib__nczhdf5filters.so`, ...)
 # in 4.10.1 — earlier builds ship none, so a compressed nczarr-v2 store fails
 # with "NetCDF: Filter error: undefined filter encountered (-136)". Pin the
-# floor so the plugin-shipping build is selected; the `[activation.env]`
-# HDF5_PLUGIN_PATH below points netcdf-c at the plugins.
+# floor so the plugin-shipping build is selected; the `[activation]` script
+# below points netcdf-c at the plugins via HDF5_PLUGIN_PATH.
 #
 # hdf5 is floored at 2.x to pick the libnetcdf 4.10.1 variant built against
 # HDF5 2.x (the same HDF5 generation the lock already resolved) rather than the
@@ -29,14 +29,24 @@ libnetcdf = ">=4.10.1"
 hdf5 = ">=2"
 libgfortran5 = "<15"
 
-[activation.env]
+[activation]
 # Point netcdf-c — and thus the Fortran runtime, nccopy/ncdump, and the
 # netCDF4-python reader, which all share this libnetcdf — at the conda-provided
 # HDF5 filter plugins so the NCZarr deflate (zlib) codec resolves on both write
-# and read (issue #111, ADR 0014). Without this a compressed nczarr-v2 store
-# fails with "NetCDF: Filter error: undefined filter encountered (-136)". pixi
-# expands $CONDA_PREFIX to the active environment prefix.
-HDF5_PLUGIN_PATH = "$CONDA_PREFIX/lib/hdf5/plugin"
+# and read (issue #111, ADR 0014). Without a resolvable plugin dir a compressed
+# nczarr-v2 store fails with "NetCDF: Filter error: undefined filter encountered
+# (-136)".
+#
+# This is an activation *script* rather than an `[activation.env]` entry so the
+# `$CONDA_PREFIX` expansion is done by the shell at activation time. An
+# `[activation.env]` value is substituted by pixi, which the shell-less
+# `pixi shell-hook --json` path (used by `prefix-dev/setup-pixi` with
+# `activate-environment: true`) does not guarantee across pixi versions; an
+# unexpanded literal `$CONDA_PREFIX/...` would point netcdf-c at a nonexistent
+# directory and resurface the -136 error. The script form expands in the shell
+# for `pixi run`/`pixi shell`, and pixi still captures the resolved value into
+# the `environment_variables` of `shell-hook --json` for shell-less consumers.
+scripts = ["activation.sh"]
 
 [pypi-dependencies]
 preserf = { path = ".", editable = true }

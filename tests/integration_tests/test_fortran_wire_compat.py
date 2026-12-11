@@ -956,26 +956,66 @@ def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
     records the deflate request as the ``zlib`` Zarr codec in each variable's
     array metadata, so the ``compression-nczarr`` scenario's fields are stored
     chunked + compressed rather than the combination aborting at
-    initialization. This asserts, through the same ``netCDF4`` reference path
-    the other nczarr test uses, that the multi-element fields report the zlib
-    filter over a bounded (not whole-variable) chunk shape, the single-element
-    field is the whole-variable chunk, the scalar stays uncompressed, and that
-    the reference reader decodes every value unchanged. No tracer is written:
-    tracer data on nczarr-v2 trips a separate, pre-existing close failure
-    unrelated to compression (the netcdf4 compression test covers tracer-data
-    compression).
+    initialization. This asserts:
+
+    * the raw on-disk Zarr v2 metadata (``.zarray`` ``compressor``) records the
+      standard ``{"id": "zlib", "level": 1}`` codec on the multi-element fields
+      and the single-element field, and *no* compressor on the scalar — read
+      directly off disk, independent of netCDF's own filter view;
+    * through the ``netCDF4`` reference path, that the multi-element fields are
+      chunked with a bounded (not whole-variable) shape, the single-element
+      field is the whole-variable chunk, and the scalar stays uncompressed;
+    * the Python reference reader *and* the native Fortran reader both decode
+      every value unchanged — so the persisted zlib-codec feature round-trips
+      through both supported readers, per the round-trip-every-reader rule.
+
+    No tracer is written: tracer data on nczarr-v2 trips a separate,
+    pre-existing close failure unrelated to compression (the netcdf4
+    compression test covers tracer-data compression).
     """
+    import json
+
     import netCDF4  # local import; netCDF4 is a dev-only dependency
 
     out_dir = tmp_path / "fortran_out"
     out_dir.mkdir()
 
-    run_scenario(fortran_binary, out_dir, "compression-nczarr")
+    # Run the writer scenario directly so a codec-unavailable environment skips
+    # (the scenario self-probes and prints a SKIP marker) rather than failing.
+    write = subprocess.run(
+        [str(fortran_binary), str(out_dir), "compression-nczarr"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if "compression-nczarr SKIP" in write.stdout:
+        pytest.skip("NCZarr deflate codec plugin unavailable in this environment")
+    assert write.returncode == 0 and (
+        "preserf-fortran: compression-nczarr OK" in write.stdout
+    ), f"writer failed.\nstdout: {write.stdout}\nstderr: {write.stderr}"
 
     store_dir = out_dir / "fcz.zarr"
     assert store_dir.is_dir(), (
         "backend='nczarr-v2' should produce a .zarr directory store, but "
         f"{store_dir} is not a directory"
+    )
+
+    # (1) Read the codec straight from the on-disk Zarr v2 array metadata, with
+    # no netCDF filter machinery in the loop, to prove the store records a
+    # *standard* Zarr codec any Zarr reader understands.
+    def zarray_compressor(var: str) -> object:
+        meta = store_dir / "savepoints" / "sp_000000" / var / ".zarray"
+        return json.loads(meta.read_text())["compressor"]
+
+    for name in ("big", "cw", "one"):
+        assert zarray_compressor(name) == {"id": "zlib", "level": 1}, (
+            f"{name!r} .zarray compressor should be the standard zlib codec, "
+            f"got {zarray_compressor(name)!r}"
+        )
+    assert zarray_compressor("sc") is None, (
+        "scalar 'sc' .zarray must record no compressor, got "
+        f"{zarray_compressor('sc')!r}"
     )
 
     url, _fmt = open_url_for(out_dir, "fcz", "nczarr-v2")
@@ -1017,7 +1057,7 @@ def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
             None,
         ), f"scalar 'sc' must be uncompressed, got {scalar_filters}"
 
-    # The reference reader decodes the deflated nczarr variables unchanged.
+    # (2) The Python reference reader decodes the deflated nczarr variables.
     dump = read_dump(url)
     sp = dump.savepoints[0]
     assert sp.name == "step"
@@ -1037,6 +1077,12 @@ def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
     np.testing.assert_array_equal(
         dump.field_data["one"][sp.fields["one"]], np.array([42.5])
     )
+
+    # (3) The native Fortran reader decodes the same compressed store: the
+    # `read-compressed-nczarr` scenario opens fcz.zarr read-only through
+    # `fs_read_field` and asserts every field value, so the zlib-codec feature
+    # round-trips through the Fortran reader as well as the Python one.
+    run_scenario(fortran_binary, out_dir, "read-compressed-nczarr")
 
 
 # ---------------------------------------------------------------------------

@@ -59,9 +59,13 @@ pointer serves writer and reader alike.
   variant, matching the generation the lock already resolved), caps
   `libgfortran5 < 15` (to keep the whole stack on the gfortran-14 toolchain the
   lock uses, since `netcdf.mod` is not portable across gfortran majors), and
-  sets `HDF5_PLUGIN_PATH = $CONDA_PREFIX/lib/hdf5/plugin` in `[activation.env]`.
-  `libnetcdf` is otherwise a transitive dependency; `hdf5` and `libgfortran5`
-  remain transitive and are floored/capped only to keep the solve coherent.
+  exports `HDF5_PLUGIN_PATH = $CONDA_PREFIX/lib/hdf5/plugin` from an
+  `[activation]` script (so the shell expands `$CONDA_PREFIX` at activation
+  time — a shell-less `pixi shell-hook --json` consumer still captures the
+  resolved value, whereas an unexpanded `[activation.env]` literal could point
+  netcdf-c at a nonexistent directory). `libnetcdf` is otherwise a transitive
+  dependency; `hdf5` and `libgfortran5` remain transitive and are
+  floored/capped only to keep the solve coherent.
 
 ## Consequences
 
@@ -69,11 +73,24 @@ pointer serves writer and reader alike.
   same keyword, the same level semantics, and the same deflate mechanism; the
   spec's `nczarr-v2` compression scenario round-trips instead of aborting.
 - Compressing on `nczarr-v2`, and reading a compressed `nczarr-v2` store, now
-  requires netcdf-c's codec plugins on `HDF5_PLUGIN_PATH`. Inside the repo's
+  requires netcdf-c's codec plugins to be resolvable (on `HDF5_PLUGIN_PATH`, or
+  on libnetcdf's compiled default plugin dir, which for conda-forge
+  `libnetcdf >= 4.10.1` is `$CONDA_PREFIX/lib/hdf5/plugin`). Inside the repo's
   pixi environment this is automatic. A consumer outside pixi must provide a
-  `libnetcdf` with the plugins (>= 4.10.1 on conda-forge) and point
-  `HDF5_PLUGIN_PATH` at them; the `netcdf4` backend is unaffected and remains
-  the dependency-free option.
+  `libnetcdf` with the plugins (>= 4.10.1 on conda-forge); the `netcdf4` backend
+  is unaffected and remains the dependency-free option.
+- Failure mode when the codec is unavailable depends on the netcdf-c version.
+  On the supported stack (`libnetcdf >= 4.10.1`) a compressed `nczarr-v2` write
+  **fails loudly** at `nf90_def_var_deflate` with "NetCDF: Filter error:
+  undefined filter encountered" (-136), surfaced through
+  `preserf_check_nf_with_msg` — there is no silent loss of the compression
+  request. Older netcdf-c (e.g. the distro-apt `libnetcdf 4.9.x` on the
+  non-GNU CI lane) instead writes a _silently uncompressed_ store; this is one
+  more reason the pixi floor is `>= 4.10.1`. Because that silent behaviour
+  cannot be detected from the write return code there, the `compression-nczarr`
+  ctest scenarios probe the codec at runtime (write a tiny deflated store and
+  check the filter took effect) and mark themselves **skipped** where it is
+  unavailable, rather than asserting a capability the environment lacks.
 - The lock moves `libnetcdf` from 4.10.0 to 4.10.1 and pins `hdf5`/`libgfortran5`
   floors/caps. These keep the existing gfortran-14, HDF5-2.x stack coherent; a
   future move to the gfortran-15 toolchain would lift the `libgfortran5` cap.
