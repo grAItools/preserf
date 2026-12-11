@@ -103,7 +103,7 @@ fmt-f-check = { cmd = ["python", "-c", "import subprocess,sys;r=subprocess.run([
 fmt-py-check = { cmd = ["ruff", "format", "--check", "src", "tests"], default-environment = "dev" }
 fmt-check = { depends-on = ["fmt-py-check", "fmt-f-check", "fmt-d-check"] }
 lint = { cmd = ["ruff", "check", "src", "tests"], default-environment = "dev" }
-test-fortran = { cmd = ["ctest", "--test-dir", "build/preserf-fortran", "--output-on-failure"], default-environment = "dev", depends-on = ["build-fortran"] }
+test-fortran = { cmd = ["ctest", "--test-dir", "build/preserf-fortran", "--output-on-failure"], default-environment = "dev", env = { PRESERF_REQUIRE_NCZARR_CODEC = "1" }, depends-on = ["build-fortran"] }
 test-py-unit = { cmd = ["pytest", "tests/unit_tests"], default-environment = "dev" }
 test-py-integration = { cmd = ["pytest", "tests/integration_tests"], default-environment = "dev" }
 test-py = { cmd = ["pytest"], default-environment = "dev" }
@@ -114,8 +114,11 @@ test-py = { cmd = ["pytest"], default-environment = "dev" }
 # `depends-on` only orders a task's own deps before its `cmd`; siblings
 # under a single `depends-on` list may run in parallel, so we need this
 # extra serialization to guarantee `pytest` doesn't start before the
-# Fortran binary exists.
-test-py-with-fortran = { cmd = ["pytest"], default-environment = "dev", env = { PRESERF_REQUIRE_FORTRAN = "1" }, depends-on = ["test-fortran"] }
+# Fortran binary exists. PRESERF_REQUIRE_NCZARR_CODEC=1 (also set on
+# test-fortran) makes the nczarr-compression tests FAIL rather than skip
+# when the codec plugins are missing, so a broken plugin install cannot
+# leave `verify` green without exercising compression (issue #111 / ADR 0014).
+test-py-with-fortran = { cmd = ["pytest"], default-environment = "dev", env = { PRESERF_REQUIRE_FORTRAN = "1", PRESERF_REQUIRE_NCZARR_CODEC = "1" }, depends-on = ["test-fortran"] }
 test-examples = { cmd = ["bash", "examples/run-all.sh"], default-environment = "examples" }
 # External-consumer end-to-end build (deselected from `verify`'s pytest run by the
 # `-m 'not consumer and not packaging'` default in pyproject; `-m consumer` here overrides it).

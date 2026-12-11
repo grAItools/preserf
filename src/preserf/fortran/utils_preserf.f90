@@ -242,6 +242,7 @@ module utils_preserf
    public :: preserf_writer_version
    public :: preserf_logical_to_byte
    public :: ppser_chunk_shape
+   public :: preserf_nczarr_deflate_works
 
    ! POSIX getcwd(3) via C interop. There is no F2008-standard intrinsic
    ! for the current working directory (gfortran's `getcwd` extension is
@@ -808,15 +809,38 @@ contains
       ! creates a deflated variable on the netcdf4 backend and, on nczarr-v2,
       ! netcdf-c records the equivalent `zlib` Zarr codec in the array metadata,
       ! so the same mechanism serves both and no backend guard is needed here.
+      !
       ! The nczarr-v2 path needs netcdf-c's NCZarr codec plugins to be
       ! resolvable at runtime (ADR 0014): they ship with conda-forge
-      ! libnetcdf >= 4.10.1 and are found via HDF5_PLUGIN_PATH, which the pixi
-      ! environment sets. If they are absent — a store written without them, or
-      ! read in an environment that lacks them — netCDF fails with "NetCDF:
-      ! Filter error: undefined filter encountered", which surfaces as a
-      ! checked, context-carrying abort through `preserf_check_nf_with_msg`
-      ! rather than silent corruption.
+      ! libnetcdf >= 4.10.1 and are found via HDF5_PLUGIN_PATH or the compiled
+      ! default plugin dir, which the pixi environment provides. When they are
+      ! absent the failure mode depends on the netcdf-c version: a recent build
+      ! (>= 4.10.1) fails `nf90_def_var_deflate` with a filter error that the
+      ! checked writes surface through `preserf_check_nf_with_msg`, but an
+      ! OLDER build (e.g. the distro-apt libnetcdf 4.9.x, which the standalone
+      ! CMake build still accepts — no version floor there) SILENTLY writes an
+      ! uncompressed store with no error. A return-code check alone cannot catch
+      ! that silent case, so for write + nczarr-v2 + compression the capability
+      ! is probed up front below (preserf_nczarr_deflate_works) and an
+      ! unsupported runtime is rejected rather than silently dropping the
+      ! caller's compression request. The probe runs BEFORE any store is opened
+      ! so a broken runtime does not truncate an existing target store.
       ppser_deflate_level = ppser_resolve_compression(compression)
+      if (ppser_deflate_level > 0 .and. eff_backend == 'nczarr-v2' .and. &
+          (eff_mode == 'w' .or. eff_mode == 'W')) then
+         if (.not. preserf_nczarr_deflate_works(directory)) then
+            write (error_unit, '(a)') &
+               'preserf: compression was requested on the nczarr-v2 backend, '// &
+               'but this netcdf-c runtime does not apply the NCZarr deflate '// &
+               '(zlib) codec — its codec plugins are not resolvable.'
+            write (error_unit, '(a)') &
+               'preserf: install a libnetcdf that ships the NCZarr codec '// &
+               'plugins (conda-forge libnetcdf >= 4.10.1) and make them '// &
+               'resolvable via HDF5_PLUGIN_PATH, or use backend=netcdf4 for a '// &
+               'compressed store.'
+            error stop 1
+         end if
+      end if
 
       ! Re-init lifecycle (issue #67). A second ppser_initialize in the
       ! same process without an intervening ppser_finalize must NOT just
@@ -1317,6 +1341,96 @@ contains
          end if
       end do
    end function replace_single_quotes
+
+   !> Probe whether a compression ("deflate"/zlib) request actually takes
+   !> effect on an nczarr-v2 store in this runtime (issue #111 / ADR 0014).
+   !>
+   !> netcdf-c only applies (and reads back) an NCZarr codec when its codec
+   !> plugins are resolvable (conda-forge libnetcdf >= 4.10.1, found via
+   !> HDF5_PLUGIN_PATH or the compiled default plugin dir). A libnetcdf that
+   !> lacks them behaves one of two ways: a recent build fails
+   !> `nf90_def_var_deflate` with a filter error, while an older build (e.g.
+   !> distro-apt 4.9.x) silently writes an uncompressed store with no error —
+   !> so a return-code check alone cannot catch the silent case. This writes a
+   !> tiny chunked + deflated variable to a throwaway
+   !> `<directory>/.preserf_codec_probe.zarr` store, reopens it, and reports
+   !> whether the deflate filter is actually present on read-back; the
+   !> throwaway store is removed afterwards. All netCDF calls are raw and every
+   !> error is tolerated, so the probe never aborts the caller.
+   !>
+   !> Contract: returns `.false.` ONLY when a probe store was written but the
+   !> deflate filter did not take effect (the genuine missing-codec case).
+   !> Where the probe cannot even be prepared for a reason the real store open
+   !> diagnoses on its own — an empty directory, an un-resolvable relative path
+   !> (getcwd failed), or a URI-unsafe directory — it returns `.true.` so the
+   !> caller defers to `preserf_open_serializer`'s own clear error for that
+   !> condition rather than mislabelling it a codec failure. `directory` is
+   !> created with mkdir -p semantics first, matching the real write open.
+   logical function preserf_nczarr_deflate_works(directory) result(ok)
+      use netcdf
+      character(len=*), intent(in) :: directory
+      character(len=:), allocatable :: abs_dir, url, probe_dir
+      logical :: resolved
+      integer :: ncerr, ncid, did, vid, shuffle, deflate, level
+      integer :: exitstat, cmdstat
+      character(len=256) :: cmdmsg
+      real(real64) :: probe_data(8)
+      integer :: p
+
+      ! Defer path-shape problems to the real open's own diagnostics.
+      ok = .true.
+      if (len_trim(directory) == 0) return
+      call resolve_abs_dir(trim(directory), abs_dir, resolved)
+      if (.not. resolved) return
+      if (uri_unsafe_char(abs_dir) /= 0) return
+
+      ! From here the path is clean, so a negative result is a real codec
+      ! failure: assume unavailable until a deflated round-trip proves otherwise.
+      ok = .false.
+      call preserf_ensure_directory(directory)
+      probe_dir = abs_dir//'/.preserf_codec_probe.zarr'
+      url = 'file://'//probe_dir//'#mode=nczarr,zarr2'
+
+      do p = 1, 8
+         probe_data(p) = real(p, real64)
+      end do
+
+      ! Define a chunked + deflated variable. A plugin-less recent netcdf-c
+      ! errors somewhere in this sequence; an older one succeeds but silently
+      ! drops the filter (caught by the read-back check below). Each step is
+      ! guarded on the previous one's success; any failure leaves ok=.false.
+      ncerr = nf90_create(url, NF90_NETCDF4, ncid)
+      if (ncerr == NF90_NOERR) then
+         ncerr = nf90_def_dim(ncid, 'x', 8, did)
+         if (ncerr == NF90_NOERR) &
+            ncerr = nf90_def_var(ncid, 'v', NF90_DOUBLE, [did], vid)
+         if (ncerr == NF90_NOERR) &
+            ncerr = nf90_def_var_chunking(ncid, vid, NF90_CHUNKED, [4])
+         if (ncerr == NF90_NOERR) &
+            ncerr = nf90_def_var_deflate(ncid, vid, shuffle=0, deflate=1, &
+                                         deflate_level=1)
+         if (ncerr == NF90_NOERR) ncerr = nf90_enddef(ncid)
+         if (ncerr == NF90_NOERR) ncerr = nf90_put_var(ncid, vid, probe_data)
+         ! Always close to release the handle; a codec resolved only at flush
+         ! surfaces its error here.
+         if (nf90_close(ncid) == NF90_NOERR .and. ncerr == NF90_NOERR) then
+            ! Reopen and confirm the deflate filter actually applies.
+            if (nf90_open(url, NF90_NOWRITE, ncid) == NF90_NOERR) then
+               if (nf90_inq_varid(ncid, 'v', vid) == NF90_NOERR) then
+                  if (nf90_inq_var_deflate(ncid, vid, shuffle, deflate, &
+                                           level) == NF90_NOERR) ok = (deflate == 1)
+               end if
+               ncerr = nf90_close(ncid)
+            end if
+         end if
+      end if
+
+      ! Remove the throwaway probe store so it does not linger beside the real
+      ! output. Best-effort: the probe result stands regardless of cleanup.
+      call execute_command_line( &
+         "rm -rf -- '"//replace_single_quotes(probe_dir)//"'", &
+         wait=.true., exitstat=exitstat, cmdstat=cmdstat, cmdmsg=cmdmsg)
+   end function preserf_nczarr_deflate_works
 
    subroutine preserf_close_serializer(s)
       type(t_serializer), intent(inout) :: s

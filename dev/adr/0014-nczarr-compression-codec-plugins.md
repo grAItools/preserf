@@ -50,10 +50,18 @@ pointer serves writer and reader alike.
   `nczarr-v2`. No separate `nf90_def_var_filter` call and no codec divergence
   between backends.
 - The up-front `ppser_initialize` rejection of `compression>0 +
-  backend=nczarr-v2` is removed. If the codec plugins are absent at runtime,
-  netCDF fails at the field-write/read boundary and surfaces as a checked,
-  context-carrying abort through `preserf_check_nf_with_msg` rather than silent
-  corruption.
+  backend=nczarr-v2` is replaced by a **capability-based** rejection: the
+  blanket "not supported" guard is gone, but on a write-mode init with
+  `compression>0` on `nczarr-v2`, `ppser_initialize` probes whether the deflate
+  codec actually takes effect (`preserf_nczarr_deflate_works`: write a tiny
+  deflated store, reopen, check the filter applied) _before any store is
+  opened_, and aborts with a clear, context-carrying message if it does not.
+  This narrows the rejection to the genuinely unsupported case — a runtime
+  whose netcdf-c cannot apply the codec — and protects standalone consumers
+  (the `src/preserf/fortran` CMake build floors no netcdf-c version), where a
+  recent plugin-less netcdf-c would otherwise error only mid-write and an older
+  one would silently drop the compression request entirely. The probe runs
+  before the real open so a broken runtime never truncates an existing store.
 - The pixi environment floors `libnetcdf >= 4.10.1` (the first build shipping
   the codec plugins), floors `hdf5 >= 2` (to select the HDF5-2.x `libnetcdf`
   variant, matching the generation the lock already resolved), caps
@@ -79,18 +87,24 @@ pointer serves writer and reader alike.
   pixi environment this is automatic. A consumer outside pixi must provide a
   `libnetcdf` with the plugins (>= 4.10.1 on conda-forge); the `netcdf4` backend
   is unaffected and remains the dependency-free option.
-- Failure mode when the codec is unavailable depends on the netcdf-c version.
-  On the supported stack (`libnetcdf >= 4.10.1`) a compressed `nczarr-v2` write
-  **fails loudly** at `nf90_def_var_deflate` with "NetCDF: Filter error:
-  undefined filter encountered" (-136), surfaced through
-  `preserf_check_nf_with_msg` — there is no silent loss of the compression
-  request. Older netcdf-c (e.g. the distro-apt `libnetcdf 4.9.x` on the
-  non-GNU CI lane) instead writes a _silently uncompressed_ store; this is one
-  more reason the pixi floor is `>= 4.10.1`. Because that silent behaviour
-  cannot be detected from the write return code there, the `compression-nczarr`
-  ctest scenarios probe the codec at runtime (write a tiny deflated store and
-  check the filter took effect) and mark themselves **skipped** where it is
-  unavailable, rather than asserting a capability the environment lacks.
+- Failure mode when the codec is unavailable is now uniform: the
+  `ppser_initialize` capability probe aborts with a clear message naming the
+  missing NCZarr codec plugins and the `libnetcdf >= 4.10.1` / `HDF5_PLUGIN_PATH`
+  requirement, regardless of netcdf-c version. This removes the only
+  data-loss-of-intent path — an older netcdf-c (e.g. the distro-apt
+  `libnetcdf 4.9.x`, which a standalone build still accepts) that would
+  otherwise write a _silently uncompressed_ store with no error. (A recent
+  plugin-less netcdf-c would instead error mid-write at `nf90_def_var_deflate`;
+  the up-front probe makes both cases fail the same, before any store is
+  opened.)
+- Test gating uses the same probe. By default a `compression-nczarr` scenario
+  **skips** where the codec is unavailable (so the optional distro-apt / ifx CI
+  lane stays green). Where the codec is _expected_ — pixi `verify`, via
+  `PRESERF_REQUIRE_NCZARR_CODEC=1` on the `test-fortran` and
+  `test-py-with-fortran` tasks — a missing codec is instead a **failure**, so a
+  broken plugin install or activation path cannot leave verification green
+  without ever exercising compression. The Python wire-compat test honours the
+  same variable.
 - The lock moves `libnetcdf` from 4.10.0 to 4.10.1 and pins `hdf5`/`libgfortran5`
   floors/caps. These keep the existing gfortran-14, HDF5-2.x stack coherent; a
   future move to the gfortran-15 toolchain would lift the `libgfortran5` cap.

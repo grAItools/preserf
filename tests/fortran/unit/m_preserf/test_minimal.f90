@@ -543,15 +543,12 @@ program test_minimal
                end do
                sc = 7_int32
 
-               ! Skip (not fail) where the NCZarr deflate codec cannot resolve
-               ! at runtime — e.g. a libnetcdf without netcdf-c's codec plugins
-               ! (ADR 0014). CTest matches the SKIP marker via
-               ! SKIP_REGULAR_EXPRESSION. See nczarr_codec_available.
-               if (.not. nczarr_codec_available(out_dir)) then
-                  write (*, '(a)') 'preserf-fortran: compression-nczarr '// &
-                     'SKIP: NCZarr deflate codec plugin unavailable'
-                  stop
-               end if
+               ! Gate on the NCZarr deflate codec capability (ADR 0014): where
+               ! it is unavailable this SKIPs by default, but FAILs when
+               ! PRESERF_REQUIRE_NCZARR_CODEC is set (pixi verify), so a broken
+               ! plugin install cannot leave verification green without ever
+               ! exercising compression. See gate_nczarr_codec.
+               call gate_nczarr_codec('compression-nczarr', out_dir)
 
                call ppser_initialize(out_dir, 'fcz', 'w', &
                                      backend='nczarr-v2', compression=1)
@@ -621,12 +618,9 @@ program test_minimal
                do ci = 1, ncomp
                   cz(ci) = real(ci/64, real64)
                end do
-               ! Skip where the NCZarr deflate codec cannot resolve (ADR 0014).
-               if (.not. nczarr_codec_available(out_dir)) then
-                  write (*, '(a)') 'preserf-fortran: compression-nczarr-env '// &
-                     'SKIP: NCZarr deflate codec plugin unavailable'
-                  stop
-               end if
+               ! Gate on the NCZarr deflate codec capability (ADR 0014):
+               ! skip by default, fail under PRESERF_REQUIRE_NCZARR_CODEC.
+               call gate_nczarr_codec('compression-nczarr-env', out_dir)
                call ppser_initialize(out_dir, 'fcze', 'w')
                call fs_register_field(ppser_serializer, 'big', 'double', &
                                       ppser_reallength, ncomp, 0, 0, 0, &
@@ -666,11 +660,7 @@ program test_minimal
                real(real64) :: one_back(1)
                integer(int32) :: scb
                integer :: ci
-               if (.not. nczarr_codec_available(out_dir)) then
-                  write (*, '(a)') 'preserf-fortran: read-compressed-nczarr '// &
-                     'SKIP: NCZarr deflate codec plugin unavailable'
-                  stop
-               end if
+               call gate_nczarr_codec('read-compressed-nczarr', out_dir)
                call ppser_initialize(out_dir, 'fcz', 'r', backend='nczarr-v2')
                call fs_register_field(ppser_serializer, 'big', 'double', &
                                       ppser_reallength, ncomp, 0, 0, 0, &
@@ -3826,61 +3816,42 @@ contains
       call nc_must(nf90_close(ncid), 'nf90_close '//url)
    end subroutine check_compression_layout_nczarr
 
-   !> Report whether the NCZarr deflate (zlib) codec resolves at runtime.
+   !> Gate a compression-nczarr scenario on the NCZarr deflate codec being
+   !> usable in this runtime (ADR 0014), using the SAME capability probe the
+   !> production write path uses (`preserf_nczarr_deflate_works`). If the codec
+   !> works the scenario proceeds. If it does not, the behaviour depends on the
+   !> `PRESERF_REQUIRE_NCZARR_CODEC` environment variable:
    !>
-   !> Compression on the nczarr-v2 backend needs netcdf-c's NCZarr codec
-   !> plugins (ADR 0014). Where they are missing netcdf-c either fails the
-   !> deflate definition/close with "undefined filter encountered" (libnetcdf
-   !> >= 4.10.1) or silently writes an uncompressed store (older libnetcdf,
-   !> e.g. the distro-apt 4.9.x on the non-GNU CI lane). This writes a tiny
-   !> chunked + deflated variable to a throwaway nczarr-v2 store under
-   !> `abs_dir`, reopens it, and reports whether the deflate filter actually
-   !> took effect — a genuine capability probe so the compression-nczarr
-   !> scenarios SKIP (rather than fail) where the codec is unavailable. It uses
-   !> raw netCDF calls and tolerates every error instead of aborting; any
-   !> failure along the way means "unavailable".
-   logical function nczarr_codec_available(abs_dir) result(ok)
-      use netcdf
-      character(len=*), intent(in) :: abs_dir
-      character(len=:), allocatable :: url
-      integer :: ncerr, ncid, did, vid, shuffle, deflate, level
-      real(real64) :: probe_data(8)
-      integer :: p
+   !>   * set (to a non-empty value other than `0`) — the environment is
+   !>     expected to support the codec (pixi `verify`/`test-fortran` set it), so
+   !>     a missing codec is a FAILURE: a broken plugin install or activation
+   !>     path must not leave verification green without exercising compression.
+   !>   * unset / `0` — the codec is optional (e.g. the distro-apt libnetcdf on
+   !>     the non-GNU CI lane), so the scenario SKIPs (CTest matches the SKIP
+   !>     marker via SKIP_REGULAR_EXPRESSION).
+   subroutine gate_nczarr_codec(scenario_name, out_dir)
+      character(len=*), intent(in) :: scenario_name, out_dir
+      character(len=16) :: req
+      integer :: stat
+      logical :: required
 
-      ok = .false.
-      do p = 1, 8
-         probe_data(p) = real(p, real64)
-      end do
-      url = 'file://'//trim(abs_dir)//'/codecprobe.zarr#mode=nczarr,zarr2'
+      if (preserf_nczarr_deflate_works(out_dir)) return
 
-      ! Define a chunked + deflated variable. On a plugin-less libnetcdf the
-      ! deflate definition (or the later close) returns an error; guard each
-      ! step on the previous one's success so a failure just leaves ok=.false.
-      ncerr = nf90_create(url, NF90_NETCDF4, ncid)
-      if (ncerr /= NF90_NOERR) return
-      ncerr = nf90_def_dim(ncid, 'x', 8, did)
-      if (ncerr == NF90_NOERR) &
-         ncerr = nf90_def_var(ncid, 'v', NF90_DOUBLE, [did], vid)
-      if (ncerr == NF90_NOERR) &
-         ncerr = nf90_def_var_chunking(ncid, vid, NF90_CHUNKED, [4])
-      if (ncerr == NF90_NOERR) &
-         ncerr = nf90_def_var_deflate(ncid, vid, shuffle=0, deflate=1, &
-                                      deflate_level=1)
-      if (ncerr == NF90_NOERR) ncerr = nf90_enddef(ncid)
-      if (ncerr == NF90_NOERR) ncerr = nf90_put_var(ncid, vid, probe_data)
-      ! Always close to release the handle; a codec resolved only at flush
-      ! surfaces its error here.
-      if (nf90_close(ncid) /= NF90_NOERR .or. ncerr /= NF90_NOERR) return
-
-      ! Reopen and confirm the deflate filter actually applies on read-back.
-      ncerr = nf90_open(url, NF90_NOWRITE, ncid)
-      if (ncerr /= NF90_NOERR) return
-      ncerr = nf90_inq_varid(ncid, 'v', vid)
-      if (ncerr == NF90_NOERR) &
-         ncerr = nf90_inq_var_deflate(ncid, vid, shuffle, deflate, level)
-      if (ncerr == NF90_NOERR) ok = (deflate == 1)
-      ncerr = nf90_close(ncid)
-   end function nczarr_codec_available
+      call get_environment_variable('PRESERF_REQUIRE_NCZARR_CODEC', req, &
+                                    status=stat)
+      required = (stat == 0 .and. len_trim(req) > 0 .and. &
+                  trim(adjustl(req)) /= '0')
+      if (required) then
+         write (*, '(a)') 'preserf-fortran: '//scenario_name// &
+            ' FAIL: NCZarr deflate codec plugin unavailable but '// &
+            'PRESERF_REQUIRE_NCZARR_CODEC is set'
+         error stop 1
+      else
+         write (*, '(a)') 'preserf-fortran: '//scenario_name// &
+            ' SKIP: NCZarr deflate codec plugin unavailable'
+         stop
+      end if
+   end subroutine gate_nczarr_codec
 
    !> Assert the single field the `compression-nczarr-env` scenario wrote to an
    !> nczarr-v2 store is chunked + carries the `zlib` codec at `level`.

@@ -974,14 +974,27 @@ def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
     compression test covers tracer-data compression).
     """
     import json
+    import os
 
     import netCDF4  # local import; netCDF4 is a dev-only dependency
 
     out_dir = tmp_path / "fortran_out"
     out_dir.mkdir()
 
-    # Run the writer scenario directly so a codec-unavailable environment skips
-    # (the scenario self-probes and prints a SKIP marker) rather than failing.
+    # Whether the NCZarr codec is *required* here. Pixi `verify`/`test-fortran`
+    # set PRESERF_REQUIRE_NCZARR_CODEC=1, so a missing codec is a failure rather
+    # than a skip — a broken plugin install must not leave verification green
+    # without exercising compression (issue #111 / ADR 0014). Elsewhere (e.g. a
+    # distro-apt build with no codec plugins) it defaults to optional.
+    require_codec = os.environ.get("PRESERF_REQUIRE_NCZARR_CODEC", "") not in (
+        "",
+        "0",
+    )
+
+    # Run the writer scenario directly so the SKIP-vs-fail decision is visible
+    # here. The scenario self-probes the codec and, when it is missing, prints a
+    # SKIP marker (optional envs) or exits non-zero with a FAIL marker (when it
+    # too sees PRESERF_REQUIRE_NCZARR_CODEC); mirror that decision on this side.
     write = subprocess.run(
         [str(fortran_binary), str(out_dir), "compression-nczarr"],
         capture_output=True,
@@ -990,7 +1003,13 @@ def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
         timeout=60,
     )
     if "compression-nczarr SKIP" in write.stdout:
-        pytest.skip("NCZarr deflate codec plugin unavailable in this environment")
+        msg = "NCZarr deflate codec plugin unavailable in this environment"
+        if require_codec:
+            pytest.fail(
+                f"{msg}, but PRESERF_REQUIRE_NCZARR_CODEC is set — the codec "
+                "plugins must be resolvable for this environment."
+            )
+        pytest.skip(msg)
     assert write.returncode == 0 and (
         "preserf-fortran: compression-nczarr OK" in write.stdout
     ), f"writer failed.\nstdout: {write.stdout}\nstderr: {write.stderr}"
