@@ -62,16 +62,25 @@ pointer serves writer and reader alike.
   recent plugin-less netcdf-c would otherwise error only mid-write and an older
   one would silently drop the compression request entirely. The probe runs
   before the real open so a broken runtime never truncates an existing store.
-  Two properties keep the probe safe: (1) its store goes in a unique,
-  caller-owned directory created with POSIX `mkdtemp(3)` under the output
-  directory, so concurrent per-rank writers (the `mpi_rank` `_rank<n>` store
-  suffix) cannot collide on or delete each other's in-flight probe, and the
-  probe removes only the directory it created — never a pre-existing user path;
-  (2) the probe classifies its outcome (works / codec-unavailable /
-  other-error), so only a genuine filter-class failure (`NF90_ENOFILTER` /
-  `NF90_EFILTER`, or the deflate silently not applied) yields the "install
-  plugins" diagnostic — an unrelated error such as an unwritable output
-  directory is surfaced as its real netCDF/filesystem error instead.
+  Several properties keep the probe safe: (1) its store goes in a unique,
+  caller-owned directory created with POSIX `mkdtemp(3)`, so concurrent
+  per-rank writers (the `mpi_rank` `_rank<n>` store suffix) cannot collide on
+  or delete each other's in-flight probe, and the probe removes only the
+  directory it created — never a pre-existing user path; (2) that directory is
+  placed in a short system-temp base (`$TMPDIR`, else `/tmp`), falling back to
+  the output directory only if the temp base is unusable, so the probe path
+  never scales with the output directory's length (a deeply nested but legal
+  output path cannot push the probe path past `PATH_MAX` and spuriously fail)
+  and the probe runs for every such init regardless of the directory value
+  (no empty/blank-padded directory can bypass it, while the real open still
+  emits its own specific error for a bad output directory); (3) the probe
+  classifies its outcome (works / codec-unavailable / other-error), so only a
+  genuine filter-class failure (netcdf-c's `NC_ENOFILTER` / `NC_EFILTER`, kept
+  as local parameters so the runtime still builds against the netcdf-fortran
+  4.5.x wrapper that predates the `NF90_*` symbols, or the deflate silently not
+  applied) yields the "install plugins" diagnostic — an unrelated error such as
+  an unwritable output directory is surfaced as its real netCDF/filesystem
+  error instead.
 - The pixi environment floors `libnetcdf >= 4.10.1` (the first build shipping
   the codec plugins), floors `hdf5 >= 2` (to select the HDF5-2.x `libnetcdf`
   variant, matching the generation the lock already resolved), caps

@@ -148,6 +148,17 @@ module utils_preserf
    integer, parameter, public :: PRESERF_CODEC_UNAVAILABLE = 1
    integer, parameter, public :: PRESERF_CODEC_PROBE_ERROR = 2
 
+   ! netcdf-c filter-error status codes (NC_ENOFILTER / NC_EFILTER). Defined
+   ! locally rather than imported as the module symbols NF90_ENOFILTER /
+   ! NF90_EFILTER, which netcdf-fortran only added in 4.6.0 (2022): the
+   ! standalone CMake build floors no netcdf-fortran version and the runtime
+   ! README supports the 4.5.x wrapper, so importing those symbols would break
+   ! the build against a 4.5.x `netcdf.mod`. The numeric values are part of
+   ! netcdf-c's stable error-code ABI (netcdf.h: NC_ENOFILTER = -136,
+   ! NC_EFILTER = -132); the classifier only tests membership in the pair.
+   integer, parameter :: PRESERF_NC_ENOFILTER = -136
+   integer, parameter :: PRESERF_NC_EFILTER = -132
+
    ! Mode: 0 = write, 1 = read, 2 = read-perturb.
    integer, save :: ppser_mode_state = 0
 
@@ -1441,8 +1452,8 @@ contains
       integer, intent(out) :: outcome
       integer, intent(out) :: probe_ncerr
       character(len=:), allocatable, intent(out) :: probe_where
-      character(len=:), allocatable :: abs_dir, url, tmpdir
-      logical :: resolved, made
+      character(len=:), allocatable :: url, tmpdir
+      logical :: made
       integer :: ncerr, close_err, ncid, did, vid, shuffle, deflate, level
       real(real64) :: probe_data(8)
       integer :: p
@@ -1451,28 +1462,23 @@ contains
       probe_ncerr = NF90_NOERR
       probe_where = ''
 
-      ! Path-shape problems: defer to the real open's own diagnostics (OK, so
-      ! the caller proceeds and preserf_open_serializer reports the empty /
-      ! unresolvable / URI-unsafe directory with its specific error).
-      if (len_trim(directory) == 0) return
-      call resolve_abs_dir(trim(directory), abs_dir, resolved)
-      if (.not. resolved) return
-      if (uri_unsafe_char(abs_dir) /= 0) return
-
-      ! The output directory must exist before we can create a probe subdir in
-      ! it; this mirrors the real write open and aborts with a clear mkdir error
-      ! if the location cannot be created at all.
-      call preserf_ensure_directory(directory)
-
-      ! A unique, exclusively-owned probe directory (collision-free across
-      ! concurrent per-rank writers; removed only because we created it).
-      call preserf_make_probe_dir(abs_dir, tmpdir, made)
+      ! Create a unique, exclusively-owned probe directory. It is placed in a
+      ! short system-temp base (independent of the output directory's length),
+      ! so a deeply nested but legal output path can never push the probe path
+      ! past PATH_MAX and spuriously fail the probe; it falls back to the output
+      ! directory only if the temp base is unusable (see
+      ! preserf_make_probe_tmpdir). Because the probe no longer depends on the
+      ! output directory's shape, it runs for EVERY write + nczarr-v2 +
+      ! compression init — no directory value (empty, blank-padded, …) can
+      ! bypass it, and the real open still emits its own specific error for a
+      ! bad output directory. The capability verdict (codec present or not) is a
+      ! property of the netcdf-c runtime, independent of where the probe writes.
+      call preserf_make_probe_tmpdir(directory, tmpdir, made)
       if (.not. made) then
          outcome = PRESERF_CODEC_PROBE_ERROR
          probe_ncerr = NF90_NOERR
-         probe_where = 'creating a temporary directory under '// &
-                       trim(directory)// &
-                       ' for the NCZarr compression capability probe'
+         probe_where = 'creating a temporary directory for the NCZarr '// &
+                       'compression capability probe'
          return
       end if
 
@@ -1572,14 +1578,13 @@ contains
    !> caller should surface verbatim through `preserf_check_nf_with_msg`.
    subroutine classify_probe_error(ncerr, where, outcome, probe_ncerr, &
                                    probe_where)
-      use netcdf, only: NF90_ENOFILTER, NF90_EFILTER
       integer, intent(in) :: ncerr
       character(len=*), intent(in) :: where
       integer, intent(out) :: outcome
       integer, intent(out) :: probe_ncerr
       character(len=:), allocatable, intent(out) :: probe_where
 
-      if (ncerr == NF90_ENOFILTER .or. ncerr == NF90_EFILTER) then
+      if (ncerr == PRESERF_NC_ENOFILTER .or. ncerr == PRESERF_NC_EFILTER) then
          outcome = PRESERF_CODEC_UNAVAILABLE
          probe_ncerr = NF90_NOERR
          probe_where = ''
@@ -1590,6 +1595,69 @@ contains
       end if
    end subroutine classify_probe_error
 
+   !> Resolve a short, absolute base directory for the compression probe's
+   !> throwaway store: `$TMPDIR` when it is set to an absolute path (trailing
+   !> slashes trimmed), else `/tmp`. Using a system-temp base keeps the probe
+   !> path short and independent of the (arbitrarily long) output directory, so
+   !> a deeply nested but legal output path cannot push the probe path past
+   !> PATH_MAX. preserf is POSIX-only (see the runtime README), so `/tmp` is a
+   !> safe fallback.
+   subroutine preserf_system_tmpdir(base)
+      character(len=:), allocatable, intent(out) :: base
+      ! Generous buffer; an over-long / truncated TMPDIR falls back to /tmp.
+      character(len=4096) :: env_value
+      integer :: env_stat
+
+      call get_environment_variable('TMPDIR', value=env_value, status=env_stat)
+      if (env_stat == 0) then
+         base = trim(adjustl(env_value))
+         ! Drop trailing slashes so the template is `<base>/.preserf_codec_...`.
+         do while (len(base) > 1)
+            if (base(len(base):len(base)) /= '/') exit
+            base = base(1:len(base) - 1)
+         end do
+         if (len(base) > 0) then
+            if (base(1:1) == '/') return
+         end if
+      end if
+      base = '/tmp'
+   end subroutine preserf_system_tmpdir
+
+   !> Create the compression probe's unique, caller-owned temporary directory.
+   !>
+   !> It is placed under a short system-temp base (`preserf_system_tmpdir`) so
+   !> the probe path never scales with the output directory's length. Only if
+   !> that base is unusable (e.g. a full or unwritable `/tmp`) does it fall back
+   !> to the output directory — resolved exactly as the real open resolves it
+   !> (`resolve_abs_dir(trim(...))`, mapping a blank value to the CWD) — so a
+   !> broken system-temp alone does not block a write the output directory would
+   !> accept. `ok` is `.false.` (and `tmpdir` unallocated) only when neither
+   !> base can host the probe directory.
+   subroutine preserf_make_probe_tmpdir(out_directory, tmpdir, ok)
+      character(len=*), intent(in) :: out_directory
+      character(len=:), allocatable, intent(out) :: tmpdir
+      logical, intent(out) :: ok
+      character(len=:), allocatable :: base, abs_dir
+      logical :: resolved
+
+      ok = .false.
+      call preserf_system_tmpdir(base)
+      if (len(base) > 0) then
+         if (uri_unsafe_char(base) == 0) call preserf_make_probe_dir(base, &
+                                                                     tmpdir, ok)
+      end if
+      if (ok) return
+
+      ! Fallback: the output directory, resolved the way the real open does.
+      if (len(out_directory) == 0) return
+      call resolve_abs_dir(trim(out_directory), abs_dir, resolved)
+      if (.not. resolved) return
+      if (uri_unsafe_char(abs_dir) /= 0) return
+      ! mkdtemp needs the parent to exist; mirror the real write open's mkdir -p.
+      call preserf_ensure_directory(out_directory)
+      call preserf_make_probe_dir(abs_dir, tmpdir, ok)
+   end subroutine preserf_make_probe_tmpdir
+
    !> Create a unique, caller-owned directory `<parent_abs>/.preserf_codec_XXXXXX`
    !> via POSIX `mkdtemp(3)` and return its resolved path. `ok` is `.false.` (and
    !> `tmpdir` left unallocated) if mkdtemp fails. Each default-kind character is
@@ -1599,9 +1667,12 @@ contains
       character(len=*), intent(in) :: parent_abs
       character(len=:), allocatable, intent(out) :: tmpdir
       logical, intent(out) :: ok
-      ! Generous bound; the template is `<parent_abs>/.preserf_codec_XXXXXX`.
-      integer, parameter :: cap = 4096
-      character(kind=c_char) :: cbuf(cap)
+      ! The C buffer is sized from the actual template length (+1 for the NUL),
+      ! NOT a fixed cap, so a deeply-nested but legal output path (valid under
+      ! PATH_MAX) is not spuriously rejected into a PROBE_ERROR abort when the
+      ! real, shorter store path would open fine. mkdtemp replaces the trailing
+      ! 'XXXXXX' in place without changing the length.
+      character(kind=c_char), allocatable :: cbuf(:)
       character(len=:), allocatable :: templ
       character(len=1) :: ch
       integer :: i, n
@@ -1609,8 +1680,7 @@ contains
       ok = .false.
       templ = trim(parent_abs)//'/.preserf_codec_XXXXXX'
       n = len(templ)
-      ! Need room for the template plus the NUL terminator.
-      if (n + 1 > cap) return
+      allocate (cbuf(n + 1))
       do i = 1, n
          cbuf(i) = char(ichar(templ(i:i)), kind=c_char)
       end do
@@ -1620,7 +1690,7 @@ contains
 
       ! mkdtemp rewrote the XXXXXX in place; copy the created path back out.
       tmpdir = ''
-      do i = 1, cap
+      do i = 1, size(cbuf)
          if (cbuf(i) == c_null_char) exit
          ch = char(ichar(cbuf(i)))
          tmpdir = tmpdir//ch

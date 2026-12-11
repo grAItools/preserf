@@ -1213,6 +1213,46 @@ def test_nczarr_compressed_init_surfaces_real_error_not_codec(
     )
 
 
+def test_nczarr_compressed_init_probes_blank_padded_directory(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A blank (whitespace-only) directory cannot bypass the capability probe.
+
+    Issue #111 / ADR 0014 regression: a whitespace-only ``directory`` has
+    nonzero length, so an earlier ``len_trim == 0`` guard would have skipped the
+    probe — yet the real open resolves a blank directory to the CWD and writes
+    there, so a plugin-less runtime would then silently store uncompressed. The
+    probe now runs for every compressed nczarr init regardless of the directory
+    value, so with the codec forced unavailable (bogus ``HDF5_PLUGIN_PATH``) and
+    a blank directory the init must still abort with the codec diagnostic. The
+    subprocess CWD is an isolated tmp dir, so the blank-directory resolution
+    cannot touch anything else.
+    """
+    import os
+
+    env = {
+        **os.environ,
+        "HDF5_PLUGIN_PATH": str(tmp_path / "no_such_plugin_dir"),
+    }
+    result = subprocess.run(
+        [str(fortran_binary), "   ", "init-compress-nczarr-direct"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        cwd=str(tmp_path),
+        env=env,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, (
+        "a blank directory must not let a compressed nczarr init skip the "
+        f"codec probe\nstdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert "NCZarr deflate (zlib) codec" in combined, (
+        f"the probe should still run for a blank directory; got:\n{combined}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Full (rank x dtype) type-coverage matrix.
 #
