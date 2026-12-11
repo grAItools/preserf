@@ -1104,6 +1104,115 @@ def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
     run_scenario(fortran_binary, out_dir, "read-compressed-nczarr")
 
 
+def _tree_snapshot(root: Path) -> dict[str, bytes]:
+    """Map every file under ``root`` to its contents, for byte-equality checks."""
+    snap: dict[str, bytes] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            snap[str(p.relative_to(root))] = p.read_bytes()
+    return snap
+
+
+def test_nczarr_compressed_init_rejects_unavailable_codec_preserves_target(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A rejected compressed nczarr init aborts cleanly and keeps the target.
+
+    Issue #111 / ADR 0014: when ``compression>0`` is requested on the
+    ``nczarr-v2`` backend in a runtime whose NCZarr deflate codec is not
+    resolvable, ``ppser_initialize`` probes the capability up front and aborts
+    with a codec diagnostic *before any store is opened*. The two gated writer
+    scenarios never reach that path (``gate_nczarr_codec`` skips/fails first),
+    so this drives the ungated ``init-compress-nczarr-direct`` scenario to cover
+    the production rejection directly. The codec is forced unavailable
+    deterministically with a bogus ``HDF5_PLUGIN_PATH`` (independent of whether
+    real plugins are installed), and the test asserts (a) a non-zero exit naming
+    the missing NCZarr codec plugins and ``HDF5_PLUGIN_PATH``, and (b) that a
+    pre-existing store at the target path is left byte-for-byte unchanged — the
+    abort must not truncate or delete it.
+    """
+    import os
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    # Pre-create an UNCOMPRESSED nczarr store at the target (needs no codec, so
+    # this step is deterministic everywhere), and snapshot it.
+    run_scenario(fortran_binary, out_dir, "init-nczarr-plain")
+    store = out_dir / "ftgt.zarr"
+    assert store.is_dir()
+    before = _tree_snapshot(store)
+    assert before, "pre-created target store should contain files"
+
+    # Attempt a compressed init with the codec forced unavailable.
+    env = {
+        **os.environ,
+        "HDF5_PLUGIN_PATH": str(tmp_path / "no_such_plugin_dir"),
+    }
+    result = subprocess.run(
+        [str(fortran_binary), str(out_dir), "init-compress-nczarr-direct"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env=env,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, (
+        "compressed init should abort when the NCZarr codec is unavailable\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert "NCZarr deflate (zlib) codec" in combined, (
+        f"abort should name the missing NCZarr codec; got:\n{combined}"
+    )
+    assert "HDF5_PLUGIN_PATH" in combined, (
+        f"abort should name the HDF5_PLUGIN_PATH requirement; got:\n{combined}"
+    )
+    assert "preserf-fortran: init-compress-nczarr-direct OK" not in combined
+
+    # The pre-existing target store must survive the aborted init unchanged.
+    assert _tree_snapshot(store) == before, (
+        "a rejected compressed init must not truncate or alter the existing "
+        "target store"
+    )
+
+
+def test_nczarr_compressed_init_surfaces_real_error_not_codec(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """An ordinary error during a compressed nczarr init is not blamed on the codec.
+
+    Issue #111 / ADR 0014: the capability probe classifies its outcome, so a
+    failure that is NOT a missing codec (here, an output ``directory`` that is
+    actually a regular file, which fails directory creation) must surface the
+    real filesystem/netCDF error rather than the misleading "install the NCZarr
+    codec plugins" diagnostic. Driven through the ungated
+    ``init-compress-nczarr-direct`` scenario so it reaches the production path.
+    """
+    not_a_dir = tmp_path / "not_a_dir"
+    not_a_dir.write_text("x")  # a regular file where a directory is expected
+
+    result = subprocess.run(
+        [str(fortran_binary), str(not_a_dir), "init-compress-nczarr-direct"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, (
+        "compressed init should abort when its output directory is invalid\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    # The real filesystem error, not the codec diagnostic.
+    assert "NCZarr deflate (zlib) codec" not in combined, (
+        f"an ordinary filesystem error must not be blamed on the codec:\n{combined}"
+    )
+    assert "output directory" in combined or "mkdir" in combined.lower(), (
+        f"abort should surface the real directory-creation error; got:\n{combined}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Full (rank x dtype) type-coverage matrix.
 #

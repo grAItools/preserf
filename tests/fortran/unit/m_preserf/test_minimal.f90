@@ -699,6 +699,56 @@ program test_minimal
                write (*, '(a)') 'preserf-fortran: read-compressed-nczarr OK'
                stop
             end block
+         else if (scenario == 'init-nczarr-plain') then
+            ! Write a small UNCOMPRESSED nczarr-v2 store at prefix 'ftgt'. This
+            ! needs no codec plugins, so it runs deterministically everywhere;
+            ! the Python negative tests use it as a pre-existing target to prove
+            ! that a later REJECTED compressed init does not truncate it.
+            block
+               real(real64) :: u(3)
+               integer :: i
+               do i = 1, 3
+                  u(i) = real(i, real64)
+               end do
+               call ppser_initialize(out_dir, 'ftgt', 'w', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'u', 'double', &
+                                      ppser_reallength, 3, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'u', u)
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: init-nczarr-plain OK'
+               stop
+            end block
+         else if (scenario == 'init-compress-nczarr-direct') then
+            ! Directly exercise ppser_initialize's capability-gated rejection for
+            ! write + nczarr-v2 + compression (NO gate_nczarr_codec in front, so
+            ! the rejection in ppser_initialize is actually reached). The Python
+            ! negative tests drive this under controlled conditions:
+            !   * HDF5_PLUGIN_PATH pointed at a missing dir forces the codec
+            !     UNAVAILABLE abort (names the plugins / HDF5_PLUGIN_PATH);
+            !   * a regular file in place of the output directory forces an
+            !     ordinary filesystem error surfaced as itself, not the codec
+            !     diagnostic.
+            ! With a working codec and a writable directory it writes a small
+            ! compressed store and prints OK (the positive control).
+            block
+               real(real64) :: u(3)
+               integer :: i
+               do i = 1, 3
+                  u(i) = real(i, real64)
+               end do
+               call ppser_initialize(out_dir, 'ftgt', 'w', &
+                                     backend='nczarr-v2', compression=1)
+               call fs_register_field(ppser_serializer, 'u', 'double', &
+                                      ppser_reallength, 3, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'u', u)
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: init-compress-nczarr-direct OK'
+               stop
+            end block
          else if (scenario == 'read-roundtrip') then
             ! Write a store, finalize, then
             ! re-open read-only and replay the same REGISTER / SAVEPOINT /
