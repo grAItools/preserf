@@ -71,9 +71,12 @@ pointer serves writer and reader alike.
   the output directory only if the temp base is unusable, so the probe path
   never scales with the output directory's length (a deeply nested but legal
   output path cannot push the probe path past `PATH_MAX` and spuriously fail)
-  and the probe runs for every such init regardless of the directory value
-  (no empty/blank-padded directory can bypass it, while the real open still
-  emits its own specific error for a bad output directory); (3) the probe
+  and the caller runs the probe for every such init whose directory is
+  non-empty (a blank-padded directory still probes, since the real open
+  resolves it to the CWD and writes there; a zero-length directory is excluded
+  so it reaches the real open's specific "requires a non-empty directory"
+  error, and the real open still emits its own error for any other bad output
+  directory); (3) the probe
   classifies its outcome (works / codec-unavailable / other-error), so only a
   genuine filter-class failure (netcdf-c's `NC_ENOFILTER` / `NC_EFILTER`, kept
   as local parameters so the runtime still builds against the netcdf-fortran

@@ -1433,10 +1433,13 @@ contains
    !> `preserf_make_probe_tmpdir`, which places it under a short system-temp base
    !> (`$TMPDIR`, else `/tmp`) and falls back to `directory` only if that base is
    !> unusable. Because the probe does not depend on `directory` (its path, and
-   !> hence the capability verdict, is independent of the output location), it
-   !> runs for EVERY compressed nczarr init — no `directory` value (empty,
-   !> blank-padded, URI-unsafe, …) can bypass it, and the real store open still
-   !> emits its own specific error for a bad output directory. The name is
+   !> hence the capability verdict, is independent of the output location), the
+   !> caller runs it for every compressed nczarr init whose `directory` is
+   !> non-empty — a blank-padded or URI-unsafe `directory` still probes, and the
+   !> real store open then emits its own specific error for a bad output
+   !> directory; a zero-length `directory` is excluded by the caller so it
+   !> reaches `preserf_open_serializer`'s "nczarr-v2 backend requires a non-empty
+   !> directory" error directly. The name is
    !> unique and caller-owned, so concurrent per-rank writers (the `mpi_rank`
    !> `_rank<n>` store suffix) cannot collide on or delete each other's in-flight
    !> probe, and the probe removes only the directory it created — never a
