@@ -1679,9 +1679,14 @@ contains
       if (.not. resolved) return
       if (uri_unsafe_char(abs_dir) /= 0) return
       ! mkdtemp needs the parent to exist; mkdir -p it directly (NOT via the
-      ! error-stopping preserf_ensure_directory), tolerating a failure.
+      ! error-stopping preserf_ensure_directory), tolerating a failure. Operate
+      ! on the RESOLVED `abs_dir` — the same directory resolve_abs_dir produced
+      ! and that preserf_make_probe_dir probes below — not the raw
+      ! `out_directory`; otherwise a blank / whitespace-only value (which
+      ! resolves to the CWD) would become `mkdir -p -- ''` and fail, falsely
+      ! rejecting a run the real open would resolve to the CWD and write fine.
       call execute_command_line( &
-         "mkdir -p -- '"//replace_single_quotes(trim(out_directory))//"'", &
+         "mkdir -p -- '"//replace_single_quotes(abs_dir)//"'", &
          wait=.true., exitstat=exitstat, cmdstat=cmdstat, cmdmsg=cmdmsg)
       if (cmdstat /= 0 .or. exitstat /= 0) return
       call preserf_make_probe_dir(abs_dir, tmpdir, ok)
