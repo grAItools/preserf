@@ -1412,20 +1412,27 @@ contains
    !> plugins are resolvable (conda-forge libnetcdf >= 4.10.1, found via
    !> HDF5_PLUGIN_PATH or the compiled default plugin dir). A libnetcdf that
    !> lacks them behaves one of two ways: a recent build fails with a
-   !> filter-class error (`NF90_ENOFILTER` / `NF90_EFILTER`), while an older
-   !> build (e.g. distro-apt 4.9.x) silently writes an uncompressed store with
-   !> no error — so a return-code check alone cannot catch the silent case.
-   !> This writes a tiny chunked + deflated variable into a private probe
-   !> directory, reopens it, and checks whether the deflate filter is actually
-   !> present on read-back. All netCDF calls are raw and every error is
-   !> tolerated, so the probe never aborts the caller.
+   !> filter-class error (netcdf-c's `NC_ENOFILTER` / `NC_EFILTER`, matched via
+   !> the local `PRESERF_NC_*` parameters), while an older build (e.g. distro-apt
+   !> 4.9.x) silently writes an uncompressed store with no error — so a
+   !> return-code check alone cannot catch the silent case. This writes a tiny
+   !> chunked + deflated variable into a private probe directory, reopens it, and
+   !> checks whether the deflate filter is actually present on read-back. All
+   !> netCDF calls are raw and every error is tolerated, so the probe never
+   !> aborts the caller.
    !>
-   !> The probe directory is created with POSIX `mkdtemp(3)` under `directory`,
-   !> giving a unique, caller-owned name even when concurrent per-rank writers
-   !> (the `mpi_rank` `_rank<n>` store suffix) share one output directory — so
-   !> two ranks cannot collide on, or delete, each other's in-flight probe. The
-   !> probe NEVER reuses or removes a path it did not create: only the
-   !> `mkdtemp`-created directory is removed, and only when `mkdtemp` succeeded.
+   !> The probe directory is created with POSIX `mkdtemp(3)` via
+   !> `preserf_make_probe_tmpdir`, which places it under a short system-temp base
+   !> (`$TMPDIR`, else `/tmp`) and falls back to `directory` only if that base is
+   !> unusable. Because the probe does not depend on `directory` (its path, and
+   !> hence the capability verdict, is independent of the output location), it
+   !> runs for EVERY compressed nczarr init — no `directory` value (empty,
+   !> blank-padded, URI-unsafe, …) can bypass it, and the real store open still
+   !> emits its own specific error for a bad output directory. The name is
+   !> unique and caller-owned, so concurrent per-rank writers (the `mpi_rank`
+   !> `_rank<n>` store suffix) cannot collide on or delete each other's in-flight
+   !> probe, and the probe removes only the directory it created — never a
+   !> pre-existing path.
    !>
    !> Outcome (see the PRESERF_CODEC_* parameters):
    !>   * `PRESERF_CODEC_OK` — compression works.
@@ -1434,17 +1441,11 @@ contains
    !>     outcome should yield the "install plugins / set HDF5_PLUGIN_PATH"
    !>     diagnostic.
    !>   * `PRESERF_CODEC_PROBE_ERROR` — some OTHER failure prevented a verdict
-   !>     (e.g. an unwritable output directory failing `nf90_create`, or
-   !>     `mkdtemp` failing). `probe_ncerr` carries the netCDF status (or
+   !>     (e.g. an unwritable probe base / output directory failing `nf90_create`
+   !>     or directory creation). `probe_ncerr` carries the netCDF status (or
    !>     NF90_NOERR for a non-netCDF failure such as mkdtemp) and `probe_where`
    !>     the failing operation, so the caller surfaces the real error rather
    !>     than mislabelling it a codec failure.
-   !>
-   !> A path-shape problem the real store open diagnoses on its own — an empty
-   !> directory, an un-resolvable relative path (getcwd failed), or a URI-unsafe
-   !> directory — yields `PRESERF_CODEC_OK` so the caller defers to
-   !> `preserf_open_serializer`'s specific error for that condition. `directory`
-   !> is created with mkdir -p semantics first, matching the real write open.
    subroutine preserf_probe_nczarr_deflate(directory, outcome, probe_ncerr, &
                                            probe_where)
       use netcdf
@@ -1573,9 +1574,10 @@ contains
    end subroutine preserf_probe_nczarr_deflate
 
    !> Classify a netCDF status from the compression probe into a codec outcome.
-   !> A filter-class status (`NF90_ENOFILTER` / `NF90_EFILTER`) means the NCZarr
-   !> codec is unavailable; anything else is an environment/filesystem error the
-   !> caller should surface verbatim through `preserf_check_nf_with_msg`.
+   !> A filter-class status (netcdf-c's `NC_ENOFILTER` / `NC_EFILTER`, held as
+   !> the local `PRESERF_NC_*` parameters) means the NCZarr codec is unavailable;
+   !> anything else is an environment/filesystem error the caller should surface
+   !> verbatim through `preserf_check_nf_with_msg`.
    subroutine classify_probe_error(ncerr, where, outcome, probe_ncerr, &
                                    probe_where)
       integer, intent(in) :: ncerr

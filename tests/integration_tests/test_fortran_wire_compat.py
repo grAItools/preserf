@@ -1188,16 +1188,28 @@ def test_nczarr_compressed_init_surfaces_real_error_not_codec(
     real filesystem/netCDF error rather than the misleading "install the NCZarr
     codec plugins" diagnostic. Driven through the ungated
     ``init-compress-nczarr-direct`` scenario so it reaches the production path.
+
+    The probe now writes under the system-temp base, so ``TMPDIR`` is pointed at
+    the same regular file: the probe's temp base is then unusable and it falls
+    back to the (also-invalid) output directory, which fails directory creation
+    with the real filesystem error BEFORE any codec check. This keeps the test
+    deterministic whether or not the codec is installed — otherwise, in a
+    codec-absent environment, the probe (in a usable ``/tmp``) would report
+    UNAVAILABLE before the bad output directory was ever reached.
     """
+    import os
+
     not_a_dir = tmp_path / "not_a_dir"
     not_a_dir.write_text("x")  # a regular file where a directory is expected
 
+    env = {**os.environ, "TMPDIR": str(not_a_dir)}
     result = subprocess.run(
         [str(fortran_binary), str(not_a_dir), "init-compress-nczarr-direct"],
         capture_output=True,
         text=True,
         check=False,
         timeout=60,
+        env=env,
     )
     combined = result.stdout + result.stderr
     assert result.returncode != 0, (
