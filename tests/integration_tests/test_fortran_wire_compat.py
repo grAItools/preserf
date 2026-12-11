@@ -947,6 +947,98 @@ def test_fortran_compressed_store_layout_and_roundtrip(
     )
 
 
+def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A compressed nczarr-v2 store carries a Zarr codec and decodes identically.
+
+    Issue #111: with ``compression=1`` and ``backend='nczarr-v2'`` the helper
+    records the deflate request as the ``zlib`` Zarr codec in each variable's
+    array metadata, so the ``compression-nczarr`` scenario's fields are stored
+    chunked + compressed rather than the combination aborting at
+    initialization. This asserts, through the same ``netCDF4`` reference path
+    the other nczarr test uses, that the multi-element fields report the zlib
+    filter over a bounded (not whole-variable) chunk shape, the single-element
+    field is the whole-variable chunk, the scalar stays uncompressed, and that
+    the reference reader decodes every value unchanged. No tracer is written:
+    tracer data on nczarr-v2 trips a separate, pre-existing close failure
+    unrelated to compression (the netcdf4 compression test covers tracer-data
+    compression).
+    """
+    import netCDF4  # local import; netCDF4 is a dev-only dependency
+
+    out_dir = tmp_path / "fortran_out"
+    out_dir.mkdir()
+
+    run_scenario(fortran_binary, out_dir, "compression-nczarr")
+
+    store_dir = out_dir / "fcz.zarr"
+    assert store_dir.is_dir(), (
+        "backend='nczarr-v2' should produce a .zarr directory store, but "
+        f"{store_dir} is not a directory"
+    )
+
+    url, _fmt = open_url_for(out_dir, "fcz", "nczarr-v2")
+
+    with netCDF4.Dataset(url, "r") as raw:
+        data_group = raw.groups["savepoints"].groups["sp_000000"]
+        # Multi-element fields are chunked + carry the zlib Zarr codec and are
+        # never one whole-variable chunk.
+        for name in ("big", "cw"):
+            var = data_group.variables[name]
+            filters = var.filters()
+            assert filters is not None and filters.get("zlib") is True, (
+                f"compressed {name!r} should report a zlib codec, got {filters}"
+            )
+            chunking = var.chunking()
+            assert chunking != "contiguous", (
+                f"a compressed variable must be chunked; {name!r} got {chunking!r}"
+            )
+            elements = int(np.prod(chunking))
+            assert elements < int(np.prod(var.shape)), (
+                f"{name!r} must not be one whole-variable chunk: "
+                f"{chunking} vs {var.shape}"
+            )
+            chunk_bytes = elements * var.dtype.itemsize
+            assert chunk_bytes <= 4 * 1024**3, (
+                f"{name!r} chunk is {chunk_bytes} bytes, over the 4 GiB cap"
+            )
+        # A single-element variable has exactly one legal chunk: the whole
+        # variable.
+        single = data_group.variables["one"]
+        single_filters = single.filters()
+        assert single_filters is not None and single_filters.get("zlib") is True
+        assert list(single.chunking()) == list(single.shape)
+        # A rank-0 variable cannot be chunked: it stays uncompressed.
+        scalar = data_group.variables["sc"]
+        scalar_filters = scalar.filters()
+        assert scalar_filters is None or scalar_filters.get("zlib") in (
+            False,
+            None,
+        ), f"scalar 'sc' must be uncompressed, got {scalar_filters}"
+
+    # The reference reader decodes the deflated nczarr variables unchanged.
+    dump = read_dump(url)
+    sp = dump.savepoints[0]
+    assert sp.name == "step"
+    np.testing.assert_array_equal(
+        dump.field_data["big"][sp.fields["big"]],
+        np.array([i // 64 for i in range(1, 4097)], dtype=np.float64),
+    )
+    # Fortran cw(i, j) = 10*i + j over (3, 4); the C-order view transposes.
+    np.testing.assert_array_equal(
+        dump.field_data["cw"][sp.fields["cw"]],
+        np.array(
+            [[10 * i + j for i in range(1, 4)] for j in range(1, 5)],
+            dtype=np.float64,
+        ),
+    )
+    assert int(dump.field_data["sc"][sp.fields["sc"]]) == 7
+    np.testing.assert_array_equal(
+        dump.field_data["one"][sp.fields["one"]], np.array([42.5])
+    )
+
+
 # ---------------------------------------------------------------------------
 # Full (rank x dtype) type-coverage matrix.
 #

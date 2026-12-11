@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Compression on the `nczarr-v2` backend (#111): `compression>0` combined
+  with `backend=nczarr-v2` now writes a chunked, deflated store that records
+  the standard `zlib` Zarr codec in each variable's array metadata and
+  round-trips losslessly, instead of being rejected at `ppser_initialize`.
+  The same `compression=` keyword, `PRESERF_COMPRESSION` env var, and deflate
+  level serve both backends. Requires netcdf-c's NCZarr codec plugins on
+  `HDF5_PLUGIN_PATH` (conda-forge `libnetcdf >= 4.10.1`), which the pixi
+  environment now provides; see ADR 0014.
 - Wheel install-chain verification: a new `consumer`-marked integration test
   installs the built wheel into a throwaway virtual environment (borrowing
   the dev environment's runtime deps, offline) and drives the consumer CMake

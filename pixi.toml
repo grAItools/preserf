@@ -7,6 +7,36 @@ fortran-compiler = "*"
 netcdf-fortran = ">=4.6.0"
 pkg-config = ">=0.29.2,<0.30"
 python = ">=3.12"
+# NCZarr compression codec plugins (issue #111, ADR 0014). netcdf-c attaches
+# an NCZarr codec (and reads one back) only when the matching HDF5 filter is
+# available as a loadable plugin on HDF5_PLUGIN_PATH; the deflate/zlib codec is
+# no exception on the NCZarr backend. conda-forge libnetcdf started shipping the
+# netcdf-c codec plugins (`lib__nch5deflate.so`, `lib__nczhdf5filters.so`, ...)
+# in 4.10.1 — earlier builds ship none, so a compressed nczarr-v2 store fails
+# with "NetCDF: Filter error: undefined filter encountered (-136)". Pin the
+# floor so the plugin-shipping build is selected; the `[activation.env]`
+# HDF5_PLUGIN_PATH below points netcdf-c at the plugins.
+#
+# hdf5 is floored at 2.x to pick the libnetcdf 4.10.1 variant built against
+# HDF5 2.x (the same HDF5 generation the lock already resolved) rather than the
+# HDF5 1.14 variant. libgfortran5 is capped below 15 to keep the whole stack on
+# the gfortran 14 toolchain the lock uses: netcdf-fortran's `netcdf.mod` is not
+# portable across gfortran majors, and conda-forge's newest netcdf-fortran is a
+# gfortran-15 rebuild that the gfortran-14 `fortran-compiler` cannot read
+# ("Cannot read module file ... created by a different version of GNU Fortran").
+# Both hdf5 and libgfortran5 are otherwise transitive dependencies.
+libnetcdf = ">=4.10.1"
+hdf5 = ">=2"
+libgfortran5 = "<15"
+
+[activation.env]
+# Point netcdf-c — and thus the Fortran runtime, nccopy/ncdump, and the
+# netCDF4-python reader, which all share this libnetcdf — at the conda-provided
+# HDF5 filter plugins so the NCZarr deflate (zlib) codec resolves on both write
+# and read (issue #111, ADR 0014). Without this a compressed nczarr-v2 store
+# fails with "NetCDF: Filter error: undefined filter encountered (-136)". pixi
+# expands $CONDA_PREFIX to the active environment prefix.
+HDF5_PLUGIN_PATH = "$CONDA_PREFIX/lib/hdf5/plugin"
 
 [pypi-dependencies]
 preserf = { path = ".", editable = true }

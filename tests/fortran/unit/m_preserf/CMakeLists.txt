@@ -224,15 +224,20 @@ preserf_scenario_test(NAME compression_arg_wins SCENARIO compression
     PASS "preserf-fortran: compression OK"
     ENVIRONMENT "PRESERF_COMPRESSION=0")
 
-# Compression on the nczarr-v2 backend is rejected at initialization: NCZarr
-# deflate needs an HDF5 filter plugin that is not always present.
+# Compression on the nczarr-v2 backend (issue #111): the same store-wide
+# compression=1 fields as `compression`, written through backend='nczarr-v2'.
+# netcdf-c records the deflate request as the `zlib` Zarr codec in the array
+# metadata; the scenario asserts the chunked + compressed layout directly on
+# the .zarr store and round-trips the fields read-only. Needs the NCZarr codec
+# plugins on HDF5_PLUGIN_PATH (ADR 0014), which the pixi environment provides.
 preserf_scenario_test(NAME compression_nczarr SCENARIO compression-nczarr
-    PASS "compression is not supported with the 'nczarr-v2' backend")
+    PASS "preserf-fortran: compression-nczarr OK")
 
-# The guard checks the RESOLVED backend, so both knobs selected through the
-# environment (PRESERF_BACKEND + PRESERF_COMPRESSION) must abort the same way.
+# The same compression on nczarr-v2, but with both knobs selected through the
+# environment (PRESERF_BACKEND + PRESERF_COMPRESSION, no keyword arguments):
+# the resolved backend drives the compressed write path identically.
 preserf_scenario_test(NAME compression_nczarr_env SCENARIO compression-nczarr-env
-    PASS "compression is not supported with the 'nczarr-v2' backend"
+    PASS "preserf-fortran: compression-nczarr-env OK"
     ENVIRONMENT "PRESERF_BACKEND=nczarr-v2" "PRESERF_COMPRESSION=1")
 
 # Issue #48: with no explicit backend= argument the backend is resolved from the

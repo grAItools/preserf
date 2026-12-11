@@ -510,20 +510,129 @@ program test_minimal
                stop
             end block
          else if (scenario == 'compression-nczarr') then
-            ! Compression is rejected on the nczarr-v2 backend: NCZarr
-            ! deflate needs an HDF5 filter plugin that is not always
-            ! present, so the store could be written but not read back.
-            call ppser_initialize(out_dir, 'fcz', 'w', &
-                                  backend='nczarr-v2', compression=1)
-            ! Unreachable: the backend guard must abort first.
-            call abort_unexpected('compression-nczarr')
+            ! Compression on the nczarr-v2 backend (issue #111): the same
+            ! store-wide compression=1 as the `compression` scenario — a
+            ! multi-element 1-D field, a rank-2 field, a scalar, and a
+            ! single-element field — but written through backend='nczarr-v2'.
+            ! netcdf-c records the deflate request as the `zlib` Zarr codec in
+            ! the array metadata, so the fields are stored chunked + compressed
+            ! and round-trip losslessly rather than the combination aborting at
+            ! initialization. The store is inspected directly (chunked + the
+            ! zlib codec on the multi-element variables; uncompressed for the
+            ! scalar) and re-opened read-only to prove the fields decode
+            ! unchanged. A tracer is deliberately NOT written here: tracer data
+            ! on the nczarr-v2 backend trips a separate, pre-existing close
+            ! failure unrelated to compression (the netcdf4 `compression`
+            ! scenario covers tracer-data compression), so folding it in would
+            ! test an out-of-scope defect.
+            block
+               real(real64) :: cz(ncomp), cz_back(ncomp)
+               real(real64) :: cw(nw_i, nw_j), cw_back(nw_i, nw_j)
+               real(real64) :: one(1)
+               real(real64) :: one_back(1)
+               integer(int32) :: sc, scb
+               integer :: ci
+               do ci = 1, ncomp
+                  cz(ci) = real(ci/64, real64)
+               end do
+               one(1) = 42.5_real64
+               do j = 1, nw_j
+                  do i = 1, nw_i
+                     cw(i, j) = real(10*i + j, real64)
+                  end do
+               end do
+               sc = 7_int32
+
+               call ppser_initialize(out_dir, 'fcz', 'w', &
+                                     backend='nczarr-v2', compression=1)
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'cw', 'double', &
+                                      ppser_reallength, nw_i, nw_j, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'sc', 'int', 4, &
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'one', 'double', &
+                                      ppser_reallength, 1, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'big', cz)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'cw', cw)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'sc', sc)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'one', one)
+               call ppser_finalize()
+
+               call check_compression_layout_nczarr(out_dir, 'fcz', 1)
+
+               ! Re-open read-only through the nczarr-v2 backend: the reader
+               ! needs no knob and netcdf-c decodes the zlib codec transparently
+               ! (given the codec plugins on HDF5_PLUGIN_PATH).
+               call ppser_initialize(out_dir, 'fcz', 'r', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'cw', 'double', &
+                                      ppser_reallength, nw_i, nw_j, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'sc', 'int', 4, &
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'one', 'double', &
+                                      ppser_reallength, 1, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'big', &
+                                  cz_back)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'cw', &
+                                  cw_back)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'sc', scb)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'one', &
+                                  one_back)
+               if (any(cz_back /= cz)) error stop &
+                  'compression-nczarr: 1-D field round-trip mismatch'
+               if (any(cw_back /= cw)) error stop &
+                  'compression-nczarr: rank-2 field round-trip mismatch'
+               if (scb /= sc) error stop &
+                  'compression-nczarr: scalar field round-trip mismatch'
+               if (one_back(1) /= one(1)) error stop &
+                  'compression-nczarr: single-element field round-trip mismatch'
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: compression-nczarr OK'
+               stop
+            end block
          else if (scenario == 'compression-nczarr-env') then
-            ! The guard checks the RESOLVED backend, so selecting nczarr-v2
-            ! through PRESERF_BACKEND (no backend= argument) plus a level
-            ! from PRESERF_COMPRESSION must abort the same way.
-            call ppser_initialize(out_dir, 'fcze', 'w')
-            ! Unreachable: the backend guard must abort first.
-            call abort_unexpected('compression-nczarr-env')
+            ! Both knobs selected through the environment (PRESERF_BACKEND=
+            ! nczarr-v2 + PRESERF_COMPRESSION=1, no backend= / compression=
+            ! arguments) must compress the nczarr-v2 store exactly like the
+            ! keyword path, proving the resolved backend drives the write path.
+            block
+               real(real64) :: cz(ncomp), cz_back(ncomp)
+               integer :: ci
+               do ci = 1, ncomp
+                  cz(ci) = real(ci/64, real64)
+               end do
+               call ppser_initialize(out_dir, 'fcze', 'w')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'big', cz)
+               call ppser_finalize()
+               call check_single_compressed_nczarr(out_dir, 'fcze', 1)
+               ! Round-trip read-back through the nczarr-v2 backend.
+               call ppser_initialize(out_dir, 'fcze', 'r', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'big', &
+                                  cz_back)
+               if (any(cz_back /= cz)) error stop &
+                  'compression-nczarr-env: 1-D field round-trip mismatch'
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: compression-nczarr-env OK'
+               stop
+            end block
          else if (scenario == 'read-roundtrip') then
             ! Write a store, finalize, then
             ! re-open read-only and replay the same REGISTER / SAVEPOINT /
@@ -3607,6 +3716,60 @@ contains
       call nc_must(nf90_close(ncid), 'nf90_close '//path)
    end subroutine check_single_compressed
 
+   !> Build the nczarr-v2 `file://...#mode=nczarr,zarr2` URL for a store at
+   !> `<abs_dir>/<prefix>.zarr`, open it read-only, and assert the compression
+   !> layout the `compression-nczarr` scenario wrote. `abs_dir` is the ctest
+   !> fixture's absolute scenario directory, so the URL needs no CWD resolution.
+   !> The same `expect_deflated` helper serves both backends: on nczarr-v2
+   !> netcdf-c reports the `zlib` Zarr codec back through `nf90_inq_var_deflate`
+   !> (deflate=1 at the written level) and `nf90_inq_var_chunking` (chunked),
+   !> exactly as on netcdf4. No tracer variable is asserted: the scenario does
+   !> not write one (tracer data on nczarr-v2 trips a separate pre-existing
+   !> close failure unrelated to compression). The scalar keeps the default —
+   !> which on nczarr-v2 is the backend's own chunking rather than contiguous —
+   !> so it is only asserted uncompressed, not contiguous.
+   subroutine check_compression_layout_nczarr(abs_dir, prefix, level)
+      use netcdf
+      character(len=*), intent(in) :: abs_dir, prefix
+      integer, intent(in) :: level
+      character(len=:), allocatable :: url
+      integer :: ncid, spid
+
+      url = 'file://'//trim(abs_dir)//'/'//trim(prefix)// &
+            '.zarr#mode=nczarr,zarr2'
+      call nc_must(nf90_open(url, NF90_NOWRITE, ncid), 'open '//url)
+      call nc_must(nf90_inq_ncid(ncid, 'savepoints', spid), &
+                   'inq_ncid savepoints')
+      call nc_must(nf90_inq_ncid(spid, 'sp_000000', spid), &
+                   'inq_ncid sp_000000')
+      call expect_deflated(spid, 'big', [ncomp], 8, level, 'nczarr field big')
+      call expect_deflated(spid, 'cw', [nw_i, nw_j], 8, level, 'nczarr field cw')
+      call expect_deflated(spid, 'one', [1], 8, level, &
+                           'nczarr single-element field one', whole_chunk=.true.)
+      call expect_uncompressed_var(spid, 'sc', 'nczarr scalar sc')
+      call nc_must(nf90_close(ncid), 'nf90_close '//url)
+   end subroutine check_compression_layout_nczarr
+
+   !> Assert the single field the `compression-nczarr-env` scenario wrote to an
+   !> nczarr-v2 store is chunked + carries the `zlib` codec at `level`.
+   subroutine check_single_compressed_nczarr(abs_dir, prefix, level)
+      use netcdf
+      character(len=*), intent(in) :: abs_dir, prefix
+      integer, intent(in) :: level
+      character(len=:), allocatable :: url
+      integer :: ncid, spid
+
+      url = 'file://'//trim(abs_dir)//'/'//trim(prefix)// &
+            '.zarr#mode=nczarr,zarr2'
+      call nc_must(nf90_open(url, NF90_NOWRITE, ncid), 'open '//url)
+      call nc_must(nf90_inq_ncid(ncid, 'savepoints', spid), &
+                   'inq_ncid savepoints')
+      call nc_must(nf90_inq_ncid(spid, 'sp_000000', spid), &
+                   'inq_ncid sp_000000')
+      call expect_deflated(spid, 'big', [ncomp], 8, level, 'nczarr field big')
+      call nc_must(nf90_close(ncid), 'nf90_close '//url)
+   end subroutine check_single_compressed_nczarr
+
    !> Assert the store written without a compression request keeps the
    !> backend's default variable layout: contiguous and uncompressed.
    subroutine check_default_layout(path)
@@ -3692,6 +3855,22 @@ contains
                    'inq_var_deflate '//name)
       if (deflate /= 0) call layout_fail(label, 'must be uncompressed')
    end subroutine expect_default_var
+
+   !> Assert one variable is uncompressed, without constraining its storage
+   !> layout. The nczarr-v2 backend reports a scalar as chunked (its default),
+   !> not contiguous, so `expect_default_var`'s contiguous check does not apply;
+   !> this checks only that no deflate/zlib codec was attached.
+   subroutine expect_uncompressed_var(grpid, name, label)
+      use netcdf
+      integer, intent(in) :: grpid
+      character(len=*), intent(in) :: name, label
+      integer :: varid, shuffle, deflate, level
+
+      call nc_must(nf90_inq_varid(grpid, name, varid), 'inq_varid '//name)
+      call nc_must(nf90_inq_var_deflate(grpid, varid, shuffle, deflate, level), &
+                   'inq_var_deflate '//name)
+      if (deflate /= 0) call layout_fail(label, 'must be uncompressed')
+   end subroutine expect_uncompressed_var
 
    !> Report a layout assertion failure for the named variable and abort;
    !> `error stop` needs a constant code, so the diagnostic is written first.

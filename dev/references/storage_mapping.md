@@ -377,10 +377,10 @@ group:
   `chunksizes`, so NetCDF4/HDF5 typically produces contiguous storage and
   NCZarr falls back to its own default chunk shape. When compression is
   requested (per [ADR 0013](../adr/0013-opt-in-store-compression.md) and
-  §9), variables are chunked with a derived, bounded chunk shape on the
-  `netcdf4` backend — the `nczarr-v2` combination is rejected at
-  initialization until the codec follow-up (#111); without a compression
-  request the backend's default layout applies. A
+  §9), variables are chunked with a derived, bounded chunk shape on **both
+  backends** — deflated on `netcdf4`, carrying the `zlib` Zarr codec in the
+  array metadata on `nczarr-v2` (#111, [ADR 0014](../adr/0014-nczarr-compression-codec-plugins.md));
+  without a compression request the backend's default layout applies. A
   separate general-purpose chunking knob remains future work; no other
   chunking guarantee is part of the schema.
 - **Derived chunk shape.** With compression on, the chunk shape comes from
@@ -469,18 +469,25 @@ Resulting NetCDF4 / NCZarr store:
 - **Chunking and compression.** A store written without a compression
   request sets no `chunksizes` and attaches no filter, so the layout is the
   backend's default (contiguous on `netcdf4`, the backend's own chunking on
-  `nczarr-v2`). Opt-in compression is implemented on the `netcdf4` backend:
+  `nczarr-v2`). Opt-in compression is implemented on **both backends**:
   [ADR 0013](../adr/0013-opt-in-store-compression.md) records the surface —
   a store-wide `compression=` keyword on `ppser_initialize` plus the
   `PRESERF_COMPRESSION` environment variable — under which variables are
-  chunked with the derived, bounded shape in §6 (the `nczarr-v2`
-  combination is rejected at initialization until the codec follow-up,
-  #111; an earlier draft suggested `!$SER OPTION` keys; superseded by that
-  decision). The keyword and the environment variable take an integer
-  zlib deflate level (1..9), `on` for the helper's default level (4), or
-  `off` / 0 for the backend's default layout, which is also what an absent
-  request selects. What remains undecided is a user-controlled chunking
-  knob independent of compression.
+  chunked with the derived, bounded shape in §6 and deflated via
+  `nf90_def_var_deflate` (an earlier draft suggested `!$SER OPTION` keys;
+  superseded by that decision). On `nczarr-v2` the same deflate request is
+  recorded as the standard `zlib` Zarr codec in each variable's array
+  metadata (`{"id": "zlib", "level": N}`), so a compressed store round-trips
+  through any Zarr reader; this needs netcdf-c's NCZarr codec plugins on
+  `HDF5_PLUGIN_PATH` at write and read time — see
+  [ADR 0014](../adr/0014-nczarr-compression-codec-plugins.md) (issue #111),
+  which the pixi environment provides. The keyword and the environment
+  variable take an integer zlib deflate level (1..9), `on` for the helper's
+  default level (4), or `off` / 0 for the backend's default layout, which is
+  also what an absent request selects. (Tracer-data compression on
+  `nczarr-v2` is held back by a separate, pre-existing tracer-on-NCZarr
+  close failure, unrelated to compression.) What remains undecided is a
+  user-controlled chunking knob independent of compression.
 - **Per-rank stores under MPI.** `ppser_initialize`'s `mpi_rank` argument
   currently maps to a `_rank<n>` suffix on the store name. Parallel HDF5 /
   parallel NCZarr is a future option.

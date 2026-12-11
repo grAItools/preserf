@@ -803,20 +803,20 @@ contains
       write (*, '(a,a)') 'preserf: SERIALIZATION IS ON, backend=', eff_backend
 
       ! Resolve the store-wide compression level BEFORE any store is opened,
-      ! so a bad level aborts without creating or truncating a file. The
-      ! level is checked against the RESOLVED backend: nczarr-v2 deflate needs
-      ! an HDF5 filter plugin that is not always present, so a compressed
-      ! NCZarr store could be written but not read back. Reject that
-      ! combination here, however the backend and the level were selected
-      ! (keyword or environment), rather than at nf90_def_var_deflate.
+      ! so a bad level aborts without creating or truncating a file. Both
+      ! backends support compression (issue #111): `nf90_def_var_deflate`
+      ! creates a deflated variable on the netcdf4 backend and, on nczarr-v2,
+      ! netcdf-c records the equivalent `zlib` Zarr codec in the array metadata,
+      ! so the same mechanism serves both and no backend guard is needed here.
+      ! The nczarr-v2 path needs netcdf-c's NCZarr codec plugins to be
+      ! resolvable at runtime (ADR 0014): they ship with conda-forge
+      ! libnetcdf >= 4.10.1 and are found via HDF5_PLUGIN_PATH, which the pixi
+      ! environment sets. If they are absent — a store written without them, or
+      ! read in an environment that lacks them — netCDF fails with "NetCDF:
+      ! Filter error: undefined filter encountered", which surfaces as a
+      ! checked, context-carrying abort through `preserf_check_nf_with_msg`
+      ! rather than silent corruption.
       ppser_deflate_level = ppser_resolve_compression(compression)
-      if (ppser_deflate_level > 0 .and. eff_backend == 'nczarr-v2') then
-         write (error_unit, '(a)') &
-            "preserf: compression is not supported with the 'nczarr-v2' backend"
-         write (error_unit, '(a)') &
-            'preserf: use backend=netcdf4 for a compressed store'
-         error stop 1
-      end if
 
       ! Re-init lifecycle (issue #67). A second ppser_initialize in the
       ! same process without an intervening ppser_finalize must NOT just
