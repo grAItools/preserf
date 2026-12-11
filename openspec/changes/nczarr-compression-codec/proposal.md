@@ -14,29 +14,37 @@ format.
 
 ## What Changes
 
-- Attach a Zarr codec through netcdf-c's NCZarr filter API
-  (`nc_def_var_filter` / the codec recorded in the Zarr array
-  metadata) so `compression>0` with `backend=nczarr-v2` writes a
-  readable, compressed store
-- Remove, or narrow to genuinely unsupported cases, the up-front
-  rejection; update `storage_mapping.md` §9 and the abort message
-- Establish and document how runtime filter plugins are provided
-  (build env + runtime), or pick a codec available without
-  external plugins
+- Attach a Zarr codec on the field-write path so `compression>0`
+  with `backend=nczarr-v2` writes a readable, compressed store.
+  `nf90_def_var_deflate` (the same call the netcdf4 backend uses)
+  is recorded by netcdf-c as the standard `zlib` Zarr codec in the
+  array metadata, so no separate `nc_def_var_filter` call is needed
+- Remove the up-front `ppser_initialize` rejection; update
+  `storage_mapping.md` §9 and the abort-path comment
+- Establish and document how the runtime codec plugins are provided
+  (conda-forge `libnetcdf >= 4.10.1` + `HDF5_PLUGIN_PATH`, via the
+  pixi environment)
 
 ## Out of Scope
 
 - The netcdf4 backend path (unchanged)
 - Default-on compression and wire-format changes
 
-## Blocked
+## Unblocked
 
-External dependency: the NCZarr codec plugins do not resolve in
-the current environment (`NetCDF: Filter error: undefined filter
-encountered`, netcdf-c 4.10.0). This change is born blocked per
-ADR 0012's blocked/deferred state; unblocking requires an
-environment where the codec plugins resolve (`HDF5_PLUGIN_PATH`
-or bundled codecs).
+Previously blocked on the NCZarr codec plugins, which did not
+resolve under the conda-forge `libnetcdf 4.10.0` the lock pinned
+(`NetCDF: Filter error: undefined filter encountered`, -136).
+Resolved: conda-forge `libnetcdf >= 4.10.1` ships netcdf-c's codec
+plugins under `$CONDA_PREFIX/lib/hdf5/plugin`. `pixi.toml` floors
+`libnetcdf >= 4.10.1` (with `hdf5 >= 2` and `libgfortran5 < 15` to
+keep the solve coherent on the existing HDF5-2.x / gfortran-14
+stack) and exports `HDF5_PLUGIN_PATH` from an `[activation]` script
+(`activation.sh`), so the shell expands `$CONDA_PREFIX` at
+activation time. The deflate path (`nf90_def_var_deflate`) already
+records the standard
+`zlib` Zarr codec on nczarr-v2, so no separate filter-API call is
+needed. See ADR 0014.
 
 ## Capabilities
 
@@ -47,6 +55,9 @@ or bundled codecs).
 
 ## Impact
 
-`utils_preserf.f90` (the guard), `m_preserf.F90` (the filter
-path), `dev/references/storage_mapping.md` §9, the
-`compression-nczarr*` negative ctest scenarios.
+`utils_preserf.f90` (the removed guard), `m_preserf.F90` (the
+compression-path comments), `pixi.toml` (dependency floors +
+`HDF5_PLUGIN_PATH`), `pixi.lock`, `dev/adr/0014-...` (new),
+`dev/references/storage_mapping.md` §9, `CHANGELOG.md`, and the
+`compression-nczarr*` ctest + Python scenarios (now positive
+round-trips).

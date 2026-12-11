@@ -133,6 +133,32 @@ module utils_preserf
    ! uncompressed size exceeds 4 GiB, so the derivation never crosses it.
    integer(int64), parameter, public :: PPSER_MAX_CHUNK_BYTES = 4294967296_int64
 
+   ! Outcome codes for `preserf_probe_nczarr_deflate` (issue #111 / ADR 0014):
+   !   OK          — a deflated nczarr-v2 variable was written and read back
+   !                 with the filter applied; compression works here.
+   !   UNAVAILABLE — the NCZarr codec plugins are not resolvable (a filter-class
+   !                 netCDF error, or the deflate silently not applied); this is
+   !                 the only case that warrants the "install libnetcdf / set
+   !                 HDF5_PLUGIN_PATH" diagnostic.
+   !   PROBE_ERROR — some OTHER error prevented the probe (e.g. an unwritable
+   !                 output directory failing nf90_create); the caller surfaces
+   !                 the actual netCDF/filesystem error instead of blaming the
+   !                 codec.
+   integer, parameter, public :: PRESERF_CODEC_OK = 0
+   integer, parameter, public :: PRESERF_CODEC_UNAVAILABLE = 1
+   integer, parameter, public :: PRESERF_CODEC_PROBE_ERROR = 2
+
+   ! netcdf-c filter-error status codes (NC_ENOFILTER / NC_EFILTER). Defined
+   ! locally rather than imported as the module symbols NF90_ENOFILTER /
+   ! NF90_EFILTER, which netcdf-fortran only added in 4.6.0 (2022): the
+   ! standalone CMake build floors no netcdf-fortran version and the runtime
+   ! README supports the 4.5.x wrapper, so importing those symbols would break
+   ! the build against a 4.5.x `netcdf.mod`. The numeric values are part of
+   ! netcdf-c's stable error-code ABI (netcdf.h: NC_ENOFILTER = -136,
+   ! NC_EFILTER = -132); the classifier only tests membership in the pair.
+   integer, parameter :: PRESERF_NC_ENOFILTER = -136
+   integer, parameter :: PRESERF_NC_EFILTER = -132
+
    ! Mode: 0 = write, 1 = read, 2 = read-perturb.
    integer, save :: ppser_mode_state = 0
 
@@ -242,6 +268,7 @@ module utils_preserf
    public :: preserf_writer_version
    public :: preserf_logical_to_byte
    public :: ppser_chunk_shape
+   public :: preserf_probe_nczarr_deflate
 
    ! POSIX getcwd(3) via C interop. There is no F2008-standard intrinsic
    ! for the current working directory (gfortran's `getcwd` extension is
@@ -259,6 +286,19 @@ module utils_preserf
          integer(c_size_t), value, intent(in) :: size
          type(c_ptr) :: res
       end function c_getcwd
+
+      ! POSIX mkdtemp(3): create a uniquely-named directory from a template
+      ! ending in 'XXXXXX', atomically and owned by the caller (mode 0700).
+      ! The template is modified in place to the created name and the result is
+      ! non-NULL on success, NULL on failure. Used by preserf_make_probe_dir to
+      ! give the compression capability probe a private, collision-free
+      ! directory even when concurrent per-rank writers share one output
+      ! directory (the `mpi_rank` `_rank<n>` store suffix, utils_preserf §path).
+      function c_mkdtemp(template) bind(c, name='mkdtemp') result(res)
+         import :: c_char, c_ptr
+         character(kind=c_char), intent(inout) :: template(*)
+         type(c_ptr) :: res
+      end function c_mkdtemp
    end interface
 
 contains
@@ -803,19 +843,74 @@ contains
       write (*, '(a,a)') 'preserf: SERIALIZATION IS ON, backend=', eff_backend
 
       ! Resolve the store-wide compression level BEFORE any store is opened,
-      ! so a bad level aborts without creating or truncating a file. The
-      ! level is checked against the RESOLVED backend: nczarr-v2 deflate needs
-      ! an HDF5 filter plugin that is not always present, so a compressed
-      ! NCZarr store could be written but not read back. Reject that
-      ! combination here, however the backend and the level were selected
-      ! (keyword or environment), rather than at nf90_def_var_deflate.
+      ! so a bad level aborts without creating or truncating a file. Both
+      ! backends support compression (issue #111): `nf90_def_var_deflate`
+      ! creates a deflated variable on the netcdf4 backend and, on nczarr-v2,
+      ! netcdf-c records the equivalent `zlib` Zarr codec in the array metadata,
+      ! so the same mechanism serves both and no backend guard is needed here.
+      !
+      ! The nczarr-v2 path needs netcdf-c's NCZarr codec plugins to be
+      ! resolvable at runtime (ADR 0014): they ship with conda-forge
+      ! libnetcdf >= 4.10.1 and are found via HDF5_PLUGIN_PATH or the compiled
+      ! default plugin dir, which the pixi environment provides. When they are
+      ! absent the failure mode depends on the netcdf-c version: a recent build
+      ! (>= 4.10.1) fails `nf90_def_var_deflate` with a filter error that the
+      ! checked writes surface through `preserf_check_nf_with_msg`, but an
+      ! OLDER build (e.g. the distro-apt libnetcdf 4.9.x, which the standalone
+      ! CMake build still accepts — no version floor there) SILENTLY writes an
+      ! uncompressed store with no error. A return-code check alone cannot catch
+      ! that silent case, so for write + nczarr-v2 + compression the capability
+      ! is probed up front below (preserf_probe_nczarr_deflate) and an
+      ! unsupported runtime is rejected rather than silently dropping the
+      ! caller's compression request. The probe runs BEFORE any store is opened
+      ! so a broken runtime does not truncate an existing target store, and only
+      ! a genuine missing-codec verdict (not an unrelated filesystem error)
+      ! yields the "install plugins" diagnostic.
+      !
+      ! A zero-length `directory` is excluded from the probe so it gets
+      ! `preserf_open_serializer`'s specific "nczarr-v2 backend requires a
+      ! non-empty directory" error rather than a generic probe failure — the
+      ! real open rejects it before writing, so there is no silent-uncompress
+      ! risk in skipping the probe for it. A blank-padded directory (len > 0)
+      ! still runs the probe, since the real open resolves it to the CWD and
+      ! writes there.
       ppser_deflate_level = ppser_resolve_compression(compression)
-      if (ppser_deflate_level > 0 .and. eff_backend == 'nczarr-v2') then
-         write (error_unit, '(a)') &
-            "preserf: compression is not supported with the 'nczarr-v2' backend"
-         write (error_unit, '(a)') &
-            'preserf: use backend=netcdf4 for a compressed store'
-         error stop 1
+      if (ppser_deflate_level > 0 .and. eff_backend == 'nczarr-v2' .and. &
+          (eff_mode == 'w' .or. eff_mode == 'W') .and. len(directory) /= 0) then
+         block
+            integer :: probe_outcome, probe_ncerr
+            character(len=:), allocatable :: probe_where
+            call preserf_probe_nczarr_deflate(directory, probe_outcome, &
+                                              probe_ncerr, probe_where)
+            select case (probe_outcome)
+            case (PRESERF_CODEC_UNAVAILABLE)
+               write (error_unit, '(a)') &
+                  'preserf: compression was requested on the nczarr-v2 '// &
+                  'backend, but this netcdf-c runtime does not apply the '// &
+                  'NCZarr deflate (zlib) codec — its codec plugins are not '// &
+                  'resolvable.'
+               write (error_unit, '(a)') &
+                  'preserf: install a libnetcdf that ships the NCZarr codec '// &
+                  'plugins (conda-forge libnetcdf >= 4.10.1) and make them '// &
+                  'resolvable via HDF5_PLUGIN_PATH, or use backend=netcdf4 '// &
+                  'for a compressed store.'
+               error stop 1
+            case (PRESERF_CODEC_PROBE_ERROR)
+               ! An unrelated error (e.g. an unwritable output directory)
+               ! prevented the probe: surface the actual cause rather than
+               ! blaming the codec. A netCDF status routes through the standard
+               ! checked-error path; a non-netCDF failure (e.g. mkdtemp) prints
+               ! the operation directly.
+               if (probe_ncerr /= NF90_NOERR) then
+                  call preserf_check_nf_with_msg(probe_ncerr, probe_where)
+               else
+                  write (error_unit, '(a,a)') &
+                     'preserf: could not verify nczarr-v2 compression support: ', &
+                     trim(probe_where)
+                  error stop 1
+               end if
+            end select
+         end block
       end if
 
       ! Re-init lifecycle (issue #67). A second ppser_initialize in the
@@ -1317,6 +1412,340 @@ contains
          end if
       end do
    end function replace_single_quotes
+
+   !> Probe whether a compression ("deflate"/zlib) request actually takes
+   !> effect on an nczarr-v2 store in this runtime (issue #111 / ADR 0014).
+   !>
+   !> netcdf-c only applies (and reads back) an NCZarr codec when its codec
+   !> plugins are resolvable (conda-forge libnetcdf >= 4.10.1, found via
+   !> HDF5_PLUGIN_PATH or the compiled default plugin dir). A libnetcdf that
+   !> lacks them behaves one of two ways: a recent build fails with a
+   !> filter-class error (netcdf-c's `NC_ENOFILTER` / `NC_EFILTER`, matched via
+   !> the local `PRESERF_NC_*` parameters), while an older build (e.g. distro-apt
+   !> 4.9.x) silently writes an uncompressed store with no error — so a
+   !> return-code check alone cannot catch the silent case. This writes a tiny
+   !> chunked + deflated variable into a private probe directory, reopens it, and
+   !> checks whether the deflate filter is actually present on read-back. All
+   !> netCDF calls are raw and every error is tolerated, so the probe never
+   !> aborts the caller.
+   !>
+   !> The probe directory is created with POSIX `mkdtemp(3)` via
+   !> `preserf_make_probe_tmpdir`, which places it under a short system-temp base
+   !> (`$TMPDIR`, else `/tmp`) and falls back to `directory` only if that base is
+   !> unusable. Because the probe does not depend on `directory` (its path, and
+   !> hence the capability verdict, is independent of the output location), the
+   !> caller runs it for every compressed nczarr init whose `directory` is
+   !> non-empty — a blank-padded or URI-unsafe `directory` still probes, and the
+   !> real store open then emits its own specific error for a bad output
+   !> directory; a zero-length `directory` is excluded by the caller so it
+   !> reaches `preserf_open_serializer`'s "nczarr-v2 backend requires a non-empty
+   !> directory" error directly. The name is
+   !> unique and caller-owned, so concurrent per-rank writers (the `mpi_rank`
+   !> `_rank<n>` store suffix) cannot collide on or delete each other's in-flight
+   !> probe, and the probe removes only the directory it created — never a
+   !> pre-existing path.
+   !>
+   !> Outcome (see the PRESERF_CODEC_* parameters):
+   !>   * `PRESERF_CODEC_OK` — compression works.
+   !>   * `PRESERF_CODEC_UNAVAILABLE` — the codec is genuinely missing (a
+   !>     filter-class error, or the deflate silently not applied). Only this
+   !>     outcome should yield the "install plugins / set HDF5_PLUGIN_PATH"
+   !>     diagnostic.
+   !>   * `PRESERF_CODEC_PROBE_ERROR` — some OTHER failure prevented a verdict
+   !>     (e.g. an unwritable probe base / output directory failing `nf90_create`
+   !>     or directory creation). `probe_ncerr` carries the netCDF status (or
+   !>     NF90_NOERR for a non-netCDF failure such as mkdtemp) and `probe_where`
+   !>     the failing operation, so the caller surfaces the real error rather
+   !>     than mislabelling it a codec failure.
+   subroutine preserf_probe_nczarr_deflate(directory, outcome, probe_ncerr, &
+                                           probe_where)
+      use netcdf
+      character(len=*), intent(in) :: directory
+      integer, intent(out) :: outcome
+      integer, intent(out) :: probe_ncerr
+      character(len=:), allocatable, intent(out) :: probe_where
+      character(len=:), allocatable :: url, tmpdir
+      logical :: made
+      integer :: ncerr, close_err, ncid, did, vid, shuffle, deflate, level
+      real(real64) :: probe_data(8)
+      integer :: p
+
+      outcome = PRESERF_CODEC_OK
+      probe_ncerr = NF90_NOERR
+      probe_where = ''
+
+      ! Create a unique, exclusively-owned probe directory. It is placed in a
+      ! short system-temp base (independent of the output directory's length),
+      ! so a deeply nested but legal output path can never push the probe path
+      ! past PATH_MAX and spuriously fail the probe; it falls back to the output
+      ! directory only if the temp base is unusable, and that fallback is
+      ! tolerant (never aborts) so this routine always returns a classified
+      ! outcome (see preserf_make_probe_tmpdir). Because the probe no longer
+      ! depends on the output directory's shape, the caller runs it for every
+      ! write + nczarr-v2 + compression init whose directory is non-empty — a
+      ! blank-padded directory still runs the probe (the real open resolves it to
+      ! the CWD and writes there), while a zero-length directory is excluded by
+      ! the caller so it gets the real open's specific "requires a non-empty
+      ! directory" error. The capability verdict (codec present or not) is a
+      ! property of the netcdf-c runtime, independent of where the probe writes.
+      call preserf_make_probe_tmpdir(directory, tmpdir, made)
+      if (.not. made) then
+         outcome = PRESERF_CODEC_PROBE_ERROR
+         probe_ncerr = NF90_NOERR
+         probe_where = 'creating a temporary directory for the NCZarr '// &
+                       'compression capability probe'
+         return
+      end if
+
+      do p = 1, 8
+         probe_data(p) = real(p, real64)
+      end do
+      url = 'file://'//tmpdir//'/probe.zarr#mode=nczarr,zarr2'
+
+      ! Define a chunked + deflated variable, keeping the FIRST error and the
+      ! operation that produced it. A filter-class status (at any step,
+      ! including the flush at close) means the codec is missing; any other
+      ! error is an environment/filesystem problem the caller should surface.
+      ncerr = nf90_create(url, NF90_NETCDF4, ncid)
+      if (ncerr /= NF90_NOERR) then
+         call classify_probe_error(ncerr, 'nf90_create (compression probe)', &
+                                   outcome, probe_ncerr, probe_where)
+         call preserf_remove_dir(tmpdir)
+         return
+      end if
+
+      ncerr = nf90_def_dim(ncid, 'x', 8, did)
+      probe_where = 'nf90_def_dim (compression probe)'
+      if (ncerr == NF90_NOERR) then
+         ncerr = nf90_def_var(ncid, 'v', NF90_DOUBLE, [did], vid)
+         probe_where = 'nf90_def_var (compression probe)'
+      end if
+      if (ncerr == NF90_NOERR) then
+         ncerr = nf90_def_var_chunking(ncid, vid, NF90_CHUNKED, [4])
+         probe_where = 'nf90_def_var_chunking (compression probe)'
+      end if
+      if (ncerr == NF90_NOERR) then
+         ncerr = nf90_def_var_deflate(ncid, vid, shuffle=0, deflate=1, &
+                                      deflate_level=1)
+         probe_where = 'nf90_def_var_deflate (compression probe)'
+      end if
+      if (ncerr == NF90_NOERR) then
+         ncerr = nf90_enddef(ncid)
+         probe_where = 'nf90_enddef (compression probe)'
+      end if
+      if (ncerr == NF90_NOERR) then
+         ncerr = nf90_put_var(ncid, vid, probe_data)
+         probe_where = 'nf90_put_var (compression probe)'
+      end if
+      ! Always close to release the handle; a codec resolved only at flush
+      ! surfaces its error here, so fold the close status in when no earlier
+      ! step failed.
+      close_err = nf90_close(ncid)
+      if (ncerr == NF90_NOERR .and. close_err /= NF90_NOERR) then
+         ncerr = close_err
+         probe_where = 'nf90_close (compression probe)'
+      end if
+
+      if (ncerr /= NF90_NOERR) then
+         ! Copy `probe_where` into a separate actual: classify_probe_error's
+         ! `where` (intent in) and `probe_where` (intent out) must not alias.
+         block
+            character(len=:), allocatable :: failed_op
+            failed_op = probe_where
+            call classify_probe_error(ncerr, failed_op, outcome, probe_ncerr, &
+                                      probe_where)
+         end block
+         call preserf_remove_dir(tmpdir)
+         return
+      end if
+
+      ! The write succeeded with no error; reopen and confirm the deflate filter
+      ! actually applied (the silent-drop case leaves it off with no error).
+      ncerr = nf90_open(url, NF90_NOWRITE, ncid)
+      if (ncerr /= NF90_NOERR) then
+         call classify_probe_error(ncerr, 'nf90_open (compression probe)', &
+                                   outcome, probe_ncerr, probe_where)
+         call preserf_remove_dir(tmpdir)
+         return
+      end if
+      ncerr = nf90_inq_varid(ncid, 'v', vid)
+      if (ncerr == NF90_NOERR) &
+         ncerr = nf90_inq_var_deflate(ncid, vid, shuffle, deflate, level)
+      if (ncerr /= NF90_NOERR) then
+         call classify_probe_error(ncerr, &
+                                   'nf90_inq_var_deflate (compression probe)', &
+                                   outcome, probe_ncerr, probe_where)
+      else if (deflate /= 1) then
+         ! Written and read back cleanly, but the filter was silently dropped:
+         ! the codec is unavailable (older netcdf-c without the plugins).
+         outcome = PRESERF_CODEC_UNAVAILABLE
+         probe_ncerr = NF90_NOERR
+         probe_where = ''
+      end if
+      close_err = nf90_close(ncid)
+
+      call preserf_remove_dir(tmpdir)
+   end subroutine preserf_probe_nczarr_deflate
+
+   !> Classify a netCDF status from the compression probe into a codec outcome.
+   !> A filter-class status (netcdf-c's `NC_ENOFILTER` / `NC_EFILTER`, held as
+   !> the local `PRESERF_NC_*` parameters) means the NCZarr codec is unavailable;
+   !> anything else is an environment/filesystem error the caller should surface
+   !> verbatim through `preserf_check_nf_with_msg`.
+   subroutine classify_probe_error(ncerr, where, outcome, probe_ncerr, &
+                                   probe_where)
+      integer, intent(in) :: ncerr
+      character(len=*), intent(in) :: where
+      integer, intent(out) :: outcome
+      integer, intent(out) :: probe_ncerr
+      character(len=:), allocatable, intent(out) :: probe_where
+
+      if (ncerr == PRESERF_NC_ENOFILTER .or. ncerr == PRESERF_NC_EFILTER) then
+         outcome = PRESERF_CODEC_UNAVAILABLE
+         probe_ncerr = NF90_NOERR
+         probe_where = ''
+      else
+         outcome = PRESERF_CODEC_PROBE_ERROR
+         probe_ncerr = ncerr
+         probe_where = where
+      end if
+   end subroutine classify_probe_error
+
+   !> Resolve a short, absolute base directory for the compression probe's
+   !> throwaway store: `$TMPDIR` when it is set to an absolute path (trailing
+   !> slashes trimmed), else `/tmp`. Using a system-temp base keeps the probe
+   !> path short and independent of the (arbitrarily long) output directory, so
+   !> a deeply nested but legal output path cannot push the probe path past
+   !> PATH_MAX. preserf is POSIX-only (see the runtime README), so `/tmp` is a
+   !> safe fallback.
+   subroutine preserf_system_tmpdir(base)
+      character(len=:), allocatable, intent(out) :: base
+      ! Generous buffer; an over-long / truncated TMPDIR falls back to /tmp.
+      character(len=4096) :: env_value
+      integer :: env_stat
+
+      call get_environment_variable('TMPDIR', value=env_value, status=env_stat)
+      if (env_stat == 0) then
+         base = trim(adjustl(env_value))
+         ! Drop trailing slashes so the template is `<base>/.preserf_codec_...`.
+         do while (len(base) > 1)
+            if (base(len(base):len(base)) /= '/') exit
+            base = base(1:len(base) - 1)
+         end do
+         if (len(base) > 0) then
+            if (base(1:1) == '/') return
+         end if
+      end if
+      base = '/tmp'
+   end subroutine preserf_system_tmpdir
+
+   !> Create the compression probe's unique, caller-owned temporary directory.
+   !>
+   !> It is placed under a short system-temp base (`preserf_system_tmpdir`) so
+   !> the probe path never scales with the output directory's length. Only if
+   !> that base is unusable (e.g. a full or unwritable `/tmp`) does it fall back
+   !> to the output directory — resolved exactly as the real open resolves it
+   !> (`resolve_abs_dir(trim(...))`, mapping a blank value to the CWD). The
+   !> fallback is fully tolerant: it mkdir -p's the parent directly (NOT via the
+   !> error-stopping `preserf_ensure_directory`) and simply reports `ok=.false.`
+   !> on any failure, so the probe never aborts from inside itself and a broken
+   !> system-temp alone does not block a write the output directory would
+   !> accept. `ok` is `.false.` (and `tmpdir` unallocated) only when neither
+   !> base can host the probe directory.
+   subroutine preserf_make_probe_tmpdir(out_directory, tmpdir, ok)
+      character(len=*), intent(in) :: out_directory
+      character(len=:), allocatable, intent(out) :: tmpdir
+      logical, intent(out) :: ok
+      character(len=:), allocatable :: base, abs_dir
+      logical :: resolved
+      integer :: exitstat, cmdstat
+      character(len=256) :: cmdmsg
+
+      ok = .false.
+      call preserf_system_tmpdir(base)
+      if (len(base) > 0) then
+         if (uri_unsafe_char(base) == 0) call preserf_make_probe_dir(base, &
+                                                                     tmpdir, ok)
+      end if
+      if (ok) return
+
+      ! Fallback: the output directory, resolved the way the real open does —
+      ! but done TOLERANTLY (never `error stop`) so the caller's probe keeps its
+      ! no-abort contract and returns a classified PRESERF_CODEC_PROBE_ERROR
+      ! rather than dying here with a generic message. Any failure just leaves
+      ! `ok = .false.`.
+      if (len(out_directory) == 0) return
+      call resolve_abs_dir(trim(out_directory), abs_dir, resolved)
+      if (.not. resolved) return
+      if (uri_unsafe_char(abs_dir) /= 0) return
+      ! mkdtemp needs the parent to exist; mkdir -p it directly (NOT via the
+      ! error-stopping preserf_ensure_directory), tolerating a failure. Operate
+      ! on the RESOLVED `abs_dir` — the same directory resolve_abs_dir produced
+      ! and that preserf_make_probe_dir probes below — not the raw
+      ! `out_directory`; otherwise a blank / whitespace-only value (which
+      ! resolves to the CWD) would become `mkdir -p -- ''` and fail, falsely
+      ! rejecting a run the real open would resolve to the CWD and write fine.
+      call execute_command_line( &
+         "mkdir -p -- '"//replace_single_quotes(abs_dir)//"'", &
+         wait=.true., exitstat=exitstat, cmdstat=cmdstat, cmdmsg=cmdmsg)
+      if (cmdstat /= 0 .or. exitstat /= 0) return
+      call preserf_make_probe_dir(abs_dir, tmpdir, ok)
+   end subroutine preserf_make_probe_tmpdir
+
+   !> Create a unique, caller-owned directory `<parent_abs>/.preserf_codec_XXXXXX`
+   !> via POSIX `mkdtemp(3)` and return its resolved path. `ok` is `.false.` (and
+   !> `tmpdir` left unallocated) if mkdtemp fails. Each default-kind character is
+   !> converted to/from `c_char` by code point (not by assuming the kinds match),
+   !> mirroring `resolve_abs_dir`'s getcwd handling.
+   subroutine preserf_make_probe_dir(parent_abs, tmpdir, ok)
+      character(len=*), intent(in) :: parent_abs
+      character(len=:), allocatable, intent(out) :: tmpdir
+      logical, intent(out) :: ok
+      ! The C buffer is sized from the actual template length (+1 for the NUL),
+      ! NOT a fixed cap, so a deeply-nested but legal output path (valid under
+      ! PATH_MAX) is not spuriously rejected into a PROBE_ERROR abort when the
+      ! real, shorter store path would open fine. mkdtemp replaces the trailing
+      ! 'XXXXXX' in place without changing the length.
+      character(kind=c_char), allocatable :: cbuf(:)
+      character(len=:), allocatable :: templ
+      character(len=1) :: ch
+      integer :: i, n
+
+      ok = .false.
+      templ = trim(parent_abs)//'/.preserf_codec_XXXXXX'
+      n = len(templ)
+      allocate (cbuf(n + 1))
+      do i = 1, n
+         cbuf(i) = char(ichar(templ(i:i)), kind=c_char)
+      end do
+      cbuf(n + 1) = c_null_char
+
+      if (.not. c_associated(c_mkdtemp(cbuf))) return
+
+      ! mkdtemp rewrote the XXXXXX in place; copy the created path back out.
+      tmpdir = ''
+      do i = 1, size(cbuf)
+         if (cbuf(i) == c_null_char) exit
+         ch = char(ichar(cbuf(i)))
+         tmpdir = tmpdir//ch
+      end do
+      ok = (len(tmpdir) > 0)
+   end subroutine preserf_make_probe_dir
+
+   !> Remove a directory tree created by this module (the compression probe's
+   !> `mkdtemp` directory). Best-effort: a failed removal does not change any
+   !> result. The path is single-quoted (and embedded quotes escaped) and `--`
+   !> terminates option parsing, matching `preserf_ensure_directory`.
+   subroutine preserf_remove_dir(dir)
+      character(len=*), intent(in) :: dir
+      integer :: exitstat, cmdstat
+      character(len=256) :: cmdmsg
+
+      if (len_trim(dir) == 0) return
+      call execute_command_line( &
+         "rm -rf -- '"//replace_single_quotes(trim(dir))//"'", &
+         wait=.true., exitstat=exitstat, cmdstat=cmdstat, cmdmsg=cmdmsg)
+   end subroutine preserf_remove_dir
 
    subroutine preserf_close_serializer(s)
       type(t_serializer), intent(inout) :: s

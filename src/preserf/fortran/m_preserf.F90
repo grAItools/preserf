@@ -3594,9 +3594,9 @@ contains
          call preserf_check_nf_with_msg(ncerr, 'def_var '//trim(fieldname))
          ! Every field- and tracer-data variable is defined here, so the
          ! store-wide level applies to both. 0 keeps the backend's default
-         ! layout; the nczarr-v2 + compression combination is already
-         ! rejected by ppser_initialize, so a non-zero level here always
-         ! means the netcdf4 backend.
+         ! layout; a non-zero level deflates the variable on either backend
+         ! (issue #111) — netcdf-c records the deflate request as the `zlib`
+         ! Zarr codec in the array metadata on nczarr-v2.
          if (ppser_deflate_level > 0) then
             call set_field_compression(grpid, varid, fieldname, nc_type, dimids)
          end if
@@ -3607,6 +3607,13 @@ contains
 
    !> Switch a freshly defined data variable to chunked storage and attach the
    !> zlib deflate filter at `ppser_deflate_level`.
+   !>
+   !> The same `nf90_def_var_deflate` call serves both backends (issue #111):
+   !> on netcdf4 it is the HDF5 deflate filter; on nczarr-v2 netcdf-c maps the
+   !> deflate request to the `zlib` Zarr codec recorded in the array metadata
+   !> (requires the NCZarr codec plugins on HDF5_PLUGIN_PATH — ADR 0014). No
+   !> separate `nf90_def_var_filter` call is needed: deflate already produces a
+   !> standard, interoperable Zarr codec.
    !>
    !> Deflate requires chunking in netCDF4/HDF5, so the chunk shape comes from
    !> `ppser_chunk_shape` over the variable's real dim lengths. A rank-0

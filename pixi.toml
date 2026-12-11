@@ -7,6 +7,46 @@ fortran-compiler = "*"
 netcdf-fortran = ">=4.6.0"
 pkg-config = ">=0.29.2,<0.30"
 python = ">=3.12"
+# NCZarr compression codec plugins (issue #111, ADR 0014). netcdf-c attaches
+# an NCZarr codec (and reads one back) only when the matching HDF5 filter is
+# available as a loadable plugin on HDF5_PLUGIN_PATH; the deflate/zlib codec is
+# no exception on the NCZarr backend. conda-forge libnetcdf started shipping the
+# netcdf-c codec plugins (`lib__nch5deflate.so`, `lib__nczhdf5filters.so`, ...)
+# in 4.10.1 — earlier builds ship none, so a compressed nczarr-v2 store fails
+# with "NetCDF: Filter error: undefined filter encountered (-136)". Pin the
+# floor so the plugin-shipping build is selected; the `[activation]` script
+# below points netcdf-c at the plugins via HDF5_PLUGIN_PATH.
+#
+# hdf5 is floored at 2.x to pick the libnetcdf 4.10.1 variant built against
+# HDF5 2.x (the same HDF5 generation the lock already resolved) rather than the
+# HDF5 1.14 variant. libgfortran5 is capped below 15 to keep the whole stack on
+# the gfortran 14 toolchain the lock uses: netcdf-fortran's `netcdf.mod` is not
+# portable across gfortran majors, and conda-forge's newest netcdf-fortran is a
+# gfortran-15 rebuild that the gfortran-14 `fortran-compiler` cannot read
+# ("Cannot read module file ... created by a different version of GNU Fortran").
+# Both hdf5 and libgfortran5 are otherwise transitive dependencies.
+libnetcdf = ">=4.10.1"
+hdf5 = ">=2"
+libgfortran5 = "<15"
+
+[activation]
+# Point netcdf-c — and thus the Fortran runtime, nccopy/ncdump, and the
+# netCDF4-python reader, which all share this libnetcdf — at the conda-provided
+# HDF5 filter plugins so the NCZarr deflate (zlib) codec resolves on both write
+# and read (issue #111, ADR 0014). Without a resolvable plugin dir a compressed
+# nczarr-v2 store fails with "NetCDF: Filter error: undefined filter encountered
+# (-136)".
+#
+# This is an activation *script* rather than an `[activation.env]` entry so the
+# `$CONDA_PREFIX` expansion is done by the shell at activation time. An
+# `[activation.env]` value is substituted by pixi, which the shell-less
+# `pixi shell-hook --json` path (used by `prefix-dev/setup-pixi` with
+# `activate-environment: true`) does not guarantee across pixi versions; an
+# unexpanded literal `$CONDA_PREFIX/...` would point netcdf-c at a nonexistent
+# directory and resurface the -136 error. The script form expands in the shell
+# for `pixi run`/`pixi shell`, and pixi still captures the resolved value into
+# the `environment_variables` of `shell-hook --json` for shell-less consumers.
+scripts = ["activation.sh"]
 
 [pypi-dependencies]
 preserf = { path = ".", editable = true }
@@ -63,7 +103,7 @@ fmt-f-check = { cmd = ["python", "-c", "import subprocess,sys;r=subprocess.run([
 fmt-py-check = { cmd = ["ruff", "format", "--check", "src", "tests"], default-environment = "dev" }
 fmt-check = { depends-on = ["fmt-py-check", "fmt-f-check", "fmt-d-check"] }
 lint = { cmd = ["ruff", "check", "src", "tests"], default-environment = "dev" }
-test-fortran = { cmd = ["ctest", "--test-dir", "build/preserf-fortran", "--output-on-failure"], default-environment = "dev", depends-on = ["build-fortran"] }
+test-fortran = { cmd = ["ctest", "--test-dir", "build/preserf-fortran", "--output-on-failure"], default-environment = "dev", env = { PRESERF_REQUIRE_NCZARR_CODEC = "1" }, depends-on = ["build-fortran"] }
 test-py-unit = { cmd = ["pytest", "tests/unit_tests"], default-environment = "dev" }
 test-py-integration = { cmd = ["pytest", "tests/integration_tests"], default-environment = "dev" }
 test-py = { cmd = ["pytest"], default-environment = "dev" }
@@ -74,8 +114,11 @@ test-py = { cmd = ["pytest"], default-environment = "dev" }
 # `depends-on` only orders a task's own deps before its `cmd`; siblings
 # under a single `depends-on` list may run in parallel, so we need this
 # extra serialization to guarantee `pytest` doesn't start before the
-# Fortran binary exists.
-test-py-with-fortran = { cmd = ["pytest"], default-environment = "dev", env = { PRESERF_REQUIRE_FORTRAN = "1" }, depends-on = ["test-fortran"] }
+# Fortran binary exists. PRESERF_REQUIRE_NCZARR_CODEC=1 (also set on
+# test-fortran) makes the nczarr-compression tests FAIL rather than skip
+# when the codec plugins are missing, so a broken plugin install cannot
+# leave `verify` green without exercising compression (issue #111 / ADR 0014).
+test-py-with-fortran = { cmd = ["pytest"], default-environment = "dev", env = { PRESERF_REQUIRE_FORTRAN = "1", PRESERF_REQUIRE_NCZARR_CODEC = "1" }, depends-on = ["test-fortran"] }
 test-examples = { cmd = ["bash", "examples/run-all.sh"], default-environment = "examples" }
 # External-consumer end-to-end build (deselected from `verify`'s pytest run by the
 # `-m 'not consumer and not packaging'` default in pyproject; `-m consumer` here overrides it).

@@ -947,6 +947,329 @@ def test_fortran_compressed_store_layout_and_roundtrip(
     )
 
 
+def test_fortran_compressed_nczarr_store_layout_and_roundtrip(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A compressed nczarr-v2 store carries a Zarr codec and decodes identically.
+
+    Issue #111: with ``compression=1`` and ``backend='nczarr-v2'`` the helper
+    records the deflate request as the ``zlib`` Zarr codec in each variable's
+    array metadata, so the ``compression-nczarr`` scenario's fields are stored
+    chunked + compressed rather than the combination aborting at
+    initialization. This asserts:
+
+    * the raw on-disk Zarr v2 metadata (``.zarray`` ``compressor``) records the
+      standard ``{"id": "zlib", "level": 1}`` codec on the multi-element fields
+      and the single-element field, and *no* compressor on the scalar — read
+      directly off disk, independent of netCDF's own filter view;
+    * through the ``netCDF4`` reference path, that the multi-element fields are
+      chunked with a bounded (not whole-variable) shape, the single-element
+      field is the whole-variable chunk, and the scalar stays uncompressed;
+    * the Python reference reader *and* the native Fortran reader both decode
+      every value unchanged — so the persisted zlib-codec feature round-trips
+      through both supported readers, per the round-trip-every-reader rule.
+
+    No tracer is written: tracer data on nczarr-v2 trips a separate,
+    pre-existing close failure unrelated to compression (the netcdf4
+    compression test covers tracer-data compression).
+    """
+    import json
+    import os
+
+    import netCDF4  # local import; netCDF4 is a dev-only dependency
+
+    out_dir = tmp_path / "fortran_out"
+    out_dir.mkdir()
+
+    # Whether the NCZarr codec is *required* here. Pixi `verify`/`test-fortran`
+    # set PRESERF_REQUIRE_NCZARR_CODEC=1, so a missing codec is a failure rather
+    # than a skip — a broken plugin install must not leave verification green
+    # without exercising compression (issue #111 / ADR 0014). Elsewhere (e.g. a
+    # distro-apt build with no codec plugins) it defaults to optional.
+    require_codec = os.environ.get("PRESERF_REQUIRE_NCZARR_CODEC", "") not in (
+        "",
+        "0",
+    )
+
+    # Run the writer scenario directly so the SKIP-vs-fail decision is visible
+    # here. The scenario self-probes the codec and, when it is missing, prints a
+    # SKIP marker (optional envs) or exits non-zero with a FAIL marker (when it
+    # too sees PRESERF_REQUIRE_NCZARR_CODEC); mirror that decision on this side.
+    write = subprocess.run(
+        [str(fortran_binary), str(out_dir), "compression-nczarr"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if "compression-nczarr SKIP" in write.stdout:
+        msg = "NCZarr deflate codec plugin unavailable in this environment"
+        if require_codec:
+            pytest.fail(
+                f"{msg}, but PRESERF_REQUIRE_NCZARR_CODEC is set — the codec "
+                "plugins must be resolvable for this environment."
+            )
+        pytest.skip(msg)
+    assert write.returncode == 0 and (
+        "preserf-fortran: compression-nczarr OK" in write.stdout
+    ), f"writer failed.\nstdout: {write.stdout}\nstderr: {write.stderr}"
+
+    store_dir = out_dir / "fcz.zarr"
+    assert store_dir.is_dir(), (
+        "backend='nczarr-v2' should produce a .zarr directory store, but "
+        f"{store_dir} is not a directory"
+    )
+
+    # (1) Read the codec straight from the on-disk Zarr v2 array metadata, with
+    # no netCDF filter machinery in the loop, to prove the store records a
+    # *standard* Zarr codec any Zarr reader understands.
+    def zarray_compressor(var: str) -> object:
+        meta = store_dir / "savepoints" / "sp_000000" / var / ".zarray"
+        return json.loads(meta.read_text())["compressor"]
+
+    for name in ("big", "cw", "one"):
+        assert zarray_compressor(name) == {"id": "zlib", "level": 1}, (
+            f"{name!r} .zarray compressor should be the standard zlib codec, "
+            f"got {zarray_compressor(name)!r}"
+        )
+    assert zarray_compressor("sc") is None, (
+        "scalar 'sc' .zarray must record no compressor, got "
+        f"{zarray_compressor('sc')!r}"
+    )
+
+    url, _fmt = open_url_for(out_dir, "fcz", "nczarr-v2")
+
+    with netCDF4.Dataset(url, "r") as raw:
+        data_group = raw.groups["savepoints"].groups["sp_000000"]
+        # Multi-element fields are chunked + carry the zlib Zarr codec and are
+        # never one whole-variable chunk.
+        for name in ("big", "cw"):
+            var = data_group.variables[name]
+            filters = var.filters()
+            assert filters is not None and filters.get("zlib") is True, (
+                f"compressed {name!r} should report a zlib codec, got {filters}"
+            )
+            chunking = var.chunking()
+            assert chunking != "contiguous", (
+                f"a compressed variable must be chunked; {name!r} got {chunking!r}"
+            )
+            elements = int(np.prod(chunking))
+            assert elements < int(np.prod(var.shape)), (
+                f"{name!r} must not be one whole-variable chunk: "
+                f"{chunking} vs {var.shape}"
+            )
+            chunk_bytes = elements * var.dtype.itemsize
+            assert chunk_bytes <= 4 * 1024**3, (
+                f"{name!r} chunk is {chunk_bytes} bytes, over the 4 GiB cap"
+            )
+        # A single-element variable has exactly one legal chunk: the whole
+        # variable.
+        single = data_group.variables["one"]
+        single_filters = single.filters()
+        assert single_filters is not None and single_filters.get("zlib") is True
+        assert list(single.chunking()) == list(single.shape)
+        # A rank-0 variable cannot be chunked: it stays uncompressed.
+        scalar = data_group.variables["sc"]
+        scalar_filters = scalar.filters()
+        assert scalar_filters is None or scalar_filters.get("zlib") in (
+            False,
+            None,
+        ), f"scalar 'sc' must be uncompressed, got {scalar_filters}"
+
+    # (2) The Python reference reader decodes the deflated nczarr variables.
+    dump = read_dump(url)
+    sp = dump.savepoints[0]
+    assert sp.name == "step"
+    np.testing.assert_array_equal(
+        dump.field_data["big"][sp.fields["big"]],
+        np.array([i // 64 for i in range(1, 4097)], dtype=np.float64),
+    )
+    # Fortran cw(i, j) = 10*i + j over (3, 4); the C-order view transposes.
+    np.testing.assert_array_equal(
+        dump.field_data["cw"][sp.fields["cw"]],
+        np.array(
+            [[10 * i + j for i in range(1, 4)] for j in range(1, 5)],
+            dtype=np.float64,
+        ),
+    )
+    assert int(dump.field_data["sc"][sp.fields["sc"]]) == 7
+    np.testing.assert_array_equal(
+        dump.field_data["one"][sp.fields["one"]], np.array([42.5])
+    )
+
+    # (3) The native Fortran reader decodes the same compressed store: the
+    # `read-compressed-nczarr` scenario opens fcz.zarr read-only through
+    # `fs_read_field` and asserts every field value, so the zlib-codec feature
+    # round-trips through the Fortran reader as well as the Python one.
+    run_scenario(fortran_binary, out_dir, "read-compressed-nczarr")
+
+
+def _tree_snapshot(root: Path) -> dict[str, bytes]:
+    """Map every file under ``root`` to its contents, for byte-equality checks."""
+    snap: dict[str, bytes] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            snap[str(p.relative_to(root))] = p.read_bytes()
+    return snap
+
+
+def test_nczarr_compressed_init_rejects_unavailable_codec_preserves_target(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A rejected compressed nczarr init aborts cleanly and keeps the target.
+
+    Issue #111 / ADR 0014: when ``compression>0`` is requested on the
+    ``nczarr-v2`` backend in a runtime whose NCZarr deflate codec is not
+    resolvable, ``ppser_initialize`` probes the capability up front and aborts
+    with a codec diagnostic *before any store is opened*. The two gated writer
+    scenarios never reach that path (``gate_nczarr_codec`` skips/fails first),
+    so this drives the ungated ``init-compress-nczarr-direct`` scenario to cover
+    the production rejection directly. The codec is forced unavailable
+    deterministically with a bogus ``HDF5_PLUGIN_PATH`` (independent of whether
+    real plugins are installed), and the test asserts (a) a non-zero exit naming
+    the missing NCZarr codec plugins and ``HDF5_PLUGIN_PATH``, and (b) that a
+    pre-existing store at the target path is left byte-for-byte unchanged — the
+    abort must not truncate or delete it.
+    """
+    import os
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    # Pre-create an UNCOMPRESSED nczarr store at the target (needs no codec, so
+    # this step is deterministic everywhere), and snapshot it.
+    run_scenario(fortran_binary, out_dir, "init-nczarr-plain")
+    store = out_dir / "ftgt.zarr"
+    assert store.is_dir()
+    before = _tree_snapshot(store)
+    assert before, "pre-created target store should contain files"
+
+    # Attempt a compressed init with the codec forced unavailable.
+    env = {
+        **os.environ,
+        "HDF5_PLUGIN_PATH": str(tmp_path / "no_such_plugin_dir"),
+    }
+    result = subprocess.run(
+        [str(fortran_binary), str(out_dir), "init-compress-nczarr-direct"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env=env,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, (
+        "compressed init should abort when the NCZarr codec is unavailable\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert "NCZarr deflate (zlib) codec" in combined, (
+        f"abort should name the missing NCZarr codec; got:\n{combined}"
+    )
+    assert "HDF5_PLUGIN_PATH" in combined, (
+        f"abort should name the HDF5_PLUGIN_PATH requirement; got:\n{combined}"
+    )
+    assert "preserf-fortran: init-compress-nczarr-direct OK" not in combined
+
+    # The pre-existing target store must survive the aborted init unchanged.
+    assert _tree_snapshot(store) == before, (
+        "a rejected compressed init must not truncate or alter the existing "
+        "target store"
+    )
+
+
+def test_nczarr_compressed_init_surfaces_real_error_not_codec(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A non-codec probe failure is classified as PROBE_ERROR, not blamed on the codec.
+
+    Issue #111 / ADR 0014: the capability probe classifies its outcome, so a
+    failure that is NOT a missing codec must surface as ``PROBE_ERROR`` (the
+    real cause) rather than the misleading "install the NCZarr codec plugins"
+    diagnostic. To drive that classification branch *deterministically and
+    independently of codec availability*, both the probe's temp base
+    (``TMPDIR``) and the output directory are pointed at a regular file: the
+    probe cannot create its temporary directory in either, so it returns
+    ``PROBE_ERROR`` and ``ppser_initialize`` emits its "could not verify
+    nczarr-v2 compression support" message — this happens before any codec
+    check, so the result is identical whether or not the codec is installed.
+
+    This genuinely guards the classification path: if the probe/classification
+    were removed, ``ppser_initialize`` would fall through to the real open on
+    the bad directory and die with "failed to create output directory" instead,
+    so the assertions below would fail. Driven through the ungated
+    ``init-compress-nczarr-direct`` scenario so it reaches the production path.
+    """
+    import os
+
+    not_a_dir = tmp_path / "not_a_dir"
+    not_a_dir.write_text("x")  # a regular file where a directory is expected
+
+    # Make both the probe's temp base and the output directory unusable, so the
+    # probe fails to create its temp dir and classifies PROBE_ERROR.
+    env = {**os.environ, "TMPDIR": str(not_a_dir)}
+    result = subprocess.run(
+        [str(fortran_binary), str(not_a_dir), "init-compress-nczarr-direct"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env=env,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, (
+        "compressed init should abort when the capability probe cannot run\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    # The classified PROBE_ERROR cause, NOT the codec diagnostic.
+    assert "NCZarr deflate (zlib) codec" not in combined, (
+        f"a non-codec probe failure must not be blamed on the codec:\n{combined}"
+    )
+    assert "could not verify nczarr-v2 compression support" in combined, (
+        "abort should surface the classified PROBE_ERROR (the probe could not "
+        f"run), proving the classification path ran; got:\n{combined}"
+    )
+
+
+def test_nczarr_compressed_init_probes_blank_padded_directory(
+    tmp_path: Path, fortran_binary: Path
+) -> None:
+    """A blank (whitespace-only) directory cannot bypass the capability probe.
+
+    Issue #111 / ADR 0014 regression: a whitespace-only ``directory`` has
+    nonzero length, so an earlier ``len_trim == 0`` guard would have skipped the
+    probe — yet the real open resolves a blank directory to the CWD and writes
+    there, so a plugin-less runtime would then silently store uncompressed. The
+    probe now runs for every compressed nczarr init regardless of the directory
+    value, so with the codec forced unavailable (bogus ``HDF5_PLUGIN_PATH``) and
+    a blank directory the init must still abort with the codec diagnostic. The
+    subprocess CWD is an isolated tmp dir, so the blank-directory resolution
+    cannot touch anything else.
+    """
+    import os
+
+    env = {
+        **os.environ,
+        "HDF5_PLUGIN_PATH": str(tmp_path / "no_such_plugin_dir"),
+    }
+    result = subprocess.run(
+        [str(fortran_binary), "   ", "init-compress-nczarr-direct"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        cwd=str(tmp_path),
+        env=env,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, (
+        "a blank directory must not let a compressed nczarr init skip the "
+        f"codec probe\nstdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert "NCZarr deflate (zlib) codec" in combined, (
+        f"the probe should still run for a blank directory; got:\n{combined}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Full (rank x dtype) type-coverage matrix.
 #

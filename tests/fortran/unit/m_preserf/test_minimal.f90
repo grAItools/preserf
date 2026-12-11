@@ -510,20 +510,245 @@ program test_minimal
                stop
             end block
          else if (scenario == 'compression-nczarr') then
-            ! Compression is rejected on the nczarr-v2 backend: NCZarr
-            ! deflate needs an HDF5 filter plugin that is not always
-            ! present, so the store could be written but not read back.
-            call ppser_initialize(out_dir, 'fcz', 'w', &
-                                  backend='nczarr-v2', compression=1)
-            ! Unreachable: the backend guard must abort first.
-            call abort_unexpected('compression-nczarr')
+            ! Compression on the nczarr-v2 backend (issue #111): the same
+            ! store-wide compression=1 as the `compression` scenario — a
+            ! multi-element 1-D field, a rank-2 field, a scalar, and a
+            ! single-element field — but written through backend='nczarr-v2'.
+            ! netcdf-c records the deflate request as the `zlib` Zarr codec in
+            ! the array metadata, so the fields are stored chunked + compressed
+            ! and round-trip losslessly rather than the combination aborting at
+            ! initialization. The store is inspected directly (chunked + the
+            ! zlib codec on the multi-element variables; uncompressed for the
+            ! scalar) and re-opened read-only to prove the fields decode
+            ! unchanged. A tracer is deliberately NOT written here: tracer data
+            ! on the nczarr-v2 backend trips a separate, pre-existing close
+            ! failure unrelated to compression (the netcdf4 `compression`
+            ! scenario covers tracer-data compression), so folding it in would
+            ! test an out-of-scope defect.
+            block
+               real(real64) :: cz(ncomp), cz_back(ncomp)
+               real(real64) :: cw(nw_i, nw_j), cw_back(nw_i, nw_j)
+               real(real64) :: one(1)
+               real(real64) :: one_back(1)
+               integer(int32) :: sc, scb
+               integer :: ci
+               do ci = 1, ncomp
+                  cz(ci) = real(ci/64, real64)
+               end do
+               one(1) = 42.5_real64
+               do j = 1, nw_j
+                  do i = 1, nw_i
+                     cw(i, j) = real(10*i + j, real64)
+                  end do
+               end do
+               sc = 7_int32
+
+               ! Gate on the NCZarr deflate codec capability (ADR 0014): where
+               ! it is unavailable this SKIPs by default, but FAILs when
+               ! PRESERF_REQUIRE_NCZARR_CODEC is set (pixi verify), so a broken
+               ! plugin install cannot leave verification green without ever
+               ! exercising compression. See gate_nczarr_codec.
+               call gate_nczarr_codec('compression-nczarr', out_dir)
+
+               call ppser_initialize(out_dir, 'fcz', 'w', &
+                                     backend='nczarr-v2', compression=1)
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'cw', 'double', &
+                                      ppser_reallength, nw_i, nw_j, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'sc', 'int', 4, &
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'one', 'double', &
+                                      ppser_reallength, 1, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'big', cz)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'cw', cw)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'sc', sc)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'one', one)
+               call ppser_finalize()
+
+               call check_compression_layout_nczarr(out_dir, 'fcz', 1)
+
+               ! Re-open read-only through the nczarr-v2 backend: the reader
+               ! needs no knob and netcdf-c decodes the zlib codec transparently
+               ! (given the codec plugins on HDF5_PLUGIN_PATH).
+               call ppser_initialize(out_dir, 'fcz', 'r', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'cw', 'double', &
+                                      ppser_reallength, nw_i, nw_j, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'sc', 'int', 4, &
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'one', 'double', &
+                                      ppser_reallength, 1, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'big', &
+                                  cz_back)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'cw', &
+                                  cw_back)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'sc', scb)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'one', &
+                                  one_back)
+               if (any(cz_back /= cz)) error stop &
+                  'compression-nczarr: 1-D field round-trip mismatch'
+               if (any(cw_back /= cw)) error stop &
+                  'compression-nczarr: rank-2 field round-trip mismatch'
+               if (scb /= sc) error stop &
+                  'compression-nczarr: scalar field round-trip mismatch'
+               if (one_back(1) /= one(1)) error stop &
+                  'compression-nczarr: single-element field round-trip mismatch'
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: compression-nczarr OK'
+               stop
+            end block
          else if (scenario == 'compression-nczarr-env') then
-            ! The guard checks the RESOLVED backend, so selecting nczarr-v2
-            ! through PRESERF_BACKEND (no backend= argument) plus a level
-            ! from PRESERF_COMPRESSION must abort the same way.
-            call ppser_initialize(out_dir, 'fcze', 'w')
-            ! Unreachable: the backend guard must abort first.
-            call abort_unexpected('compression-nczarr-env')
+            ! Both knobs selected through the environment (PRESERF_BACKEND=
+            ! nczarr-v2 + PRESERF_COMPRESSION=1, no backend= / compression=
+            ! arguments) must compress the nczarr-v2 store exactly like the
+            ! keyword path, proving the resolved backend drives the write path.
+            block
+               real(real64) :: cz(ncomp), cz_back(ncomp)
+               integer :: ci
+               do ci = 1, ncomp
+                  cz(ci) = real(ci/64, real64)
+               end do
+               ! Gate on the NCZarr deflate codec capability (ADR 0014):
+               ! skip by default, fail under PRESERF_REQUIRE_NCZARR_CODEC.
+               call gate_nczarr_codec('compression-nczarr-env', out_dir)
+               call ppser_initialize(out_dir, 'fcze', 'w')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'big', cz)
+               call ppser_finalize()
+               call check_single_compressed_nczarr(out_dir, 'fcze', 1)
+               ! Round-trip read-back through the nczarr-v2 backend.
+               call ppser_initialize(out_dir, 'fcze', 'r', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'big', &
+                                  cz_back)
+               if (any(cz_back /= cz)) error stop &
+                  'compression-nczarr-env: 1-D field round-trip mismatch'
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: compression-nczarr-env OK'
+               stop
+            end block
+         else if (scenario == 'read-compressed-nczarr') then
+            ! Issue #111 / cross-reader round-trip: open a compressed nczarr-v2
+            ! store that the `compression-nczarr` scenario (or the Python
+            ! wire-compat test) wrote at <out_dir>/fcz.zarr, read-only through
+            ! the native Fortran reader, and assert every field decodes to its
+            ! written value. Pairs with the Python reference reader so the
+            ! persisted zlib-codec feature round-trips through BOTH supported
+            ! readers, not only Python. The reader needs no compression knob;
+            ! netcdf-c decodes the zlib codec transparently (given the codec
+            ! plugins on HDF5_PLUGIN_PATH). Skips the same way as the writer
+            ! scenario where the codec cannot resolve.
+            block
+               real(real64) :: cz_back(ncomp)
+               real(real64) :: cw_back(nw_i, nw_j)
+               real(real64) :: one_back(1)
+               integer(int32) :: scb
+               integer :: ci
+               call gate_nczarr_codec('read-compressed-nczarr', out_dir)
+               call ppser_initialize(out_dir, 'fcz', 'r', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'big', 'double', &
+                                      ppser_reallength, ncomp, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'cw', 'double', &
+                                      ppser_reallength, nw_i, nw_j, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'sc', 'int', 4, &
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_register_field(ppser_serializer, 'one', 'double', &
+                                      ppser_reallength, 1, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'big', &
+                                  cz_back)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'cw', &
+                                  cw_back)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'sc', scb)
+               call fs_read_field(ppser_serializer, ppser_savepoint, 'one', &
+                                  one_back)
+               do ci = 1, ncomp
+                  if (cz_back(ci) /= real(ci/64, real64)) error stop &
+                     'read-compressed-nczarr: 1-D field value mismatch'
+               end do
+               do j = 1, nw_j
+                  do i = 1, nw_i
+                     if (cw_back(i, j) /= real(10*i + j, real64)) error stop &
+                        'read-compressed-nczarr: rank-2 field value mismatch'
+                  end do
+               end do
+               if (scb /= 7_int32) error stop &
+                  'read-compressed-nczarr: scalar field value mismatch'
+               if (one_back(1) /= 42.5_real64) error stop &
+                  'read-compressed-nczarr: single-element field value mismatch'
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: read-compressed-nczarr OK'
+               stop
+            end block
+         else if (scenario == 'init-nczarr-plain') then
+            ! Write a small UNCOMPRESSED nczarr-v2 store at prefix 'ftgt'. This
+            ! needs no codec plugins, so it runs deterministically everywhere;
+            ! the Python negative tests use it as a pre-existing target to prove
+            ! that a later REJECTED compressed init does not truncate it.
+            block
+               real(real64) :: u(3)
+               integer :: i
+               do i = 1, 3
+                  u(i) = real(i, real64)
+               end do
+               call ppser_initialize(out_dir, 'ftgt', 'w', backend='nczarr-v2')
+               call fs_register_field(ppser_serializer, 'u', 'double', &
+                                      ppser_reallength, 3, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'u', u)
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: init-nczarr-plain OK'
+               stop
+            end block
+         else if (scenario == 'init-compress-nczarr-direct') then
+            ! Directly exercise ppser_initialize's capability-gated rejection for
+            ! write + nczarr-v2 + compression (NO gate_nczarr_codec in front, so
+            ! the rejection in ppser_initialize is actually reached). The Python
+            ! negative tests drive this under controlled conditions:
+            !   * HDF5_PLUGIN_PATH pointed at a missing dir forces the codec
+            !     UNAVAILABLE abort (names the plugins / HDF5_PLUGIN_PATH);
+            !   * a regular file in place of the output directory forces an
+            !     ordinary filesystem error surfaced as itself, not the codec
+            !     diagnostic.
+            ! With a working codec and a writable directory it writes a small
+            ! compressed store and prints OK (the positive control).
+            block
+               real(real64) :: u(3)
+               integer :: i
+               do i = 1, 3
+                  u(i) = real(i, real64)
+               end do
+               call ppser_initialize(out_dir, 'ftgt', 'w', &
+                                     backend='nczarr-v2', compression=1)
+               call fs_register_field(ppser_serializer, 'u', 'double', &
+                                      ppser_reallength, 3, 0, 0, 0, &
+                                      0, 0, 0, 0, 0, 0, 0, 0)
+               call fs_create_savepoint('step', ppser_savepoint)
+               call fs_write_field(ppser_serializer, ppser_savepoint, 'u', u)
+               call ppser_finalize()
+               write (*, '(a)') 'preserf-fortran: init-compress-nczarr-direct OK'
+               stop
+            end block
          else if (scenario == 'read-roundtrip') then
             ! Write a store, finalize, then
             ! re-open read-only and replay the same REGISTER / SAVEPOINT /
@@ -3607,6 +3832,118 @@ contains
       call nc_must(nf90_close(ncid), 'nf90_close '//path)
    end subroutine check_single_compressed
 
+   !> Build the nczarr-v2 `file://...#mode=nczarr,zarr2` URL for a store at
+   !> `<abs_dir>/<prefix>.zarr`, open it read-only, and assert the compression
+   !> layout the `compression-nczarr` scenario wrote. `abs_dir` is the ctest
+   !> fixture's absolute scenario directory, so the URL needs no CWD resolution.
+   !> The same `expect_deflated` helper serves both backends: on nczarr-v2
+   !> netcdf-c reports the `zlib` Zarr codec back through `nf90_inq_var_deflate`
+   !> (deflate=1 at the written level) and `nf90_inq_var_chunking` (chunked),
+   !> exactly as on netcdf4. No tracer variable is asserted: the scenario does
+   !> not write one (tracer data on nczarr-v2 trips a separate pre-existing
+   !> close failure unrelated to compression). The scalar keeps the default —
+   !> which on nczarr-v2 is the backend's own chunking rather than contiguous —
+   !> so it is only asserted uncompressed, not contiguous.
+   subroutine check_compression_layout_nczarr(abs_dir, prefix, level)
+      use netcdf
+      character(len=*), intent(in) :: abs_dir, prefix
+      integer, intent(in) :: level
+      character(len=:), allocatable :: url
+      integer :: ncid, spid
+
+      url = 'file://'//trim(abs_dir)//'/'//trim(prefix)// &
+            '.zarr#mode=nczarr,zarr2'
+      call nc_must(nf90_open(url, NF90_NOWRITE, ncid), 'open '//url)
+      call nc_must(nf90_inq_ncid(ncid, 'savepoints', spid), &
+                   'inq_ncid savepoints')
+      call nc_must(nf90_inq_ncid(spid, 'sp_000000', spid), &
+                   'inq_ncid sp_000000')
+      call expect_deflated(spid, 'big', [ncomp], 8, level, 'nczarr field big')
+      call expect_deflated(spid, 'cw', [nw_i, nw_j], 8, level, 'nczarr field cw')
+      call expect_deflated(spid, 'one', [1], 8, level, &
+                           'nczarr single-element field one', whole_chunk=.true.)
+      call expect_uncompressed_var(spid, 'sc', 'nczarr scalar sc')
+      call nc_must(nf90_close(ncid), 'nf90_close '//url)
+   end subroutine check_compression_layout_nczarr
+
+   !> Gate a compression-nczarr scenario on the NCZarr deflate codec being
+   !> usable in this runtime (ADR 0014), using the SAME capability probe the
+   !> production write path uses (`preserf_probe_nczarr_deflate`). If the codec
+   !> works the scenario proceeds. If it does not, the behaviour depends on the
+   !> `PRESERF_REQUIRE_NCZARR_CODEC` environment variable:
+   !>
+   !>   * set (to a non-empty value other than `0`) — the environment is
+   !>     expected to support the codec (pixi `verify`/`test-fortran` set it), so
+   !>     a missing codec is a FAILURE: a broken plugin install or activation
+   !>     path must not leave verification green without exercising compression.
+   !>   * unset / `0` — the codec is optional (e.g. the distro-apt libnetcdf on
+   !>     the non-GNU CI lane), so the scenario SKIPs (CTest matches the SKIP
+   !>     marker via SKIP_REGULAR_EXPRESSION).
+   !>
+   !> A probe error unrelated to the codec (e.g. an unwritable output dir) is a
+   !> real test failure and aborts with the actual netCDF/operation diagnostic,
+   !> never the misleading "codec unavailable" message.
+   subroutine gate_nczarr_codec(scenario_name, out_dir)
+      use netcdf, only: NF90_NOERR
+      character(len=*), intent(in) :: scenario_name, out_dir
+      character(len=16) :: req
+      integer :: stat, probe_outcome, probe_ncerr
+      character(len=:), allocatable :: probe_where
+      logical :: required
+
+      call preserf_probe_nczarr_deflate(out_dir, probe_outcome, probe_ncerr, &
+                                        probe_where)
+      if (probe_outcome == PRESERF_CODEC_OK) return
+
+      if (probe_outcome == PRESERF_CODEC_PROBE_ERROR) then
+         ! Not a codec question — surface the actual failure.
+         if (probe_ncerr /= NF90_NOERR) then
+            call preserf_check_nf_with_msg(probe_ncerr, &
+                                           scenario_name//': '//probe_where)
+         else
+            write (*, '(a)') 'preserf-fortran: '//scenario_name// &
+               ' FAIL: compression probe error: '//trim(probe_where)
+            error stop 1
+         end if
+      end if
+
+      ! PRESERF_CODEC_UNAVAILABLE: skip, or fail when the codec is required.
+      call get_environment_variable('PRESERF_REQUIRE_NCZARR_CODEC', req, &
+                                    status=stat)
+      required = (stat == 0 .and. len_trim(req) > 0 .and. &
+                  trim(adjustl(req)) /= '0')
+      if (required) then
+         write (*, '(a)') 'preserf-fortran: '//scenario_name// &
+            ' FAIL: NCZarr deflate codec plugin unavailable but '// &
+            'PRESERF_REQUIRE_NCZARR_CODEC is set'
+         error stop 1
+      else
+         write (*, '(a)') 'preserf-fortran: '//scenario_name// &
+            ' SKIP: NCZarr deflate codec plugin unavailable'
+         stop
+      end if
+   end subroutine gate_nczarr_codec
+
+   !> Assert the single field the `compression-nczarr-env` scenario wrote to an
+   !> nczarr-v2 store is chunked + carries the `zlib` codec at `level`.
+   subroutine check_single_compressed_nczarr(abs_dir, prefix, level)
+      use netcdf
+      character(len=*), intent(in) :: abs_dir, prefix
+      integer, intent(in) :: level
+      character(len=:), allocatable :: url
+      integer :: ncid, spid
+
+      url = 'file://'//trim(abs_dir)//'/'//trim(prefix)// &
+            '.zarr#mode=nczarr,zarr2'
+      call nc_must(nf90_open(url, NF90_NOWRITE, ncid), 'open '//url)
+      call nc_must(nf90_inq_ncid(ncid, 'savepoints', spid), &
+                   'inq_ncid savepoints')
+      call nc_must(nf90_inq_ncid(spid, 'sp_000000', spid), &
+                   'inq_ncid sp_000000')
+      call expect_deflated(spid, 'big', [ncomp], 8, level, 'nczarr field big')
+      call nc_must(nf90_close(ncid), 'nf90_close '//url)
+   end subroutine check_single_compressed_nczarr
+
    !> Assert the store written without a compression request keeps the
    !> backend's default variable layout: contiguous and uncompressed.
    subroutine check_default_layout(path)
@@ -3692,6 +4029,22 @@ contains
                    'inq_var_deflate '//name)
       if (deflate /= 0) call layout_fail(label, 'must be uncompressed')
    end subroutine expect_default_var
+
+   !> Assert one variable is uncompressed, without constraining its storage
+   !> layout. The nczarr-v2 backend reports a scalar as chunked (its default),
+   !> not contiguous, so `expect_default_var`'s contiguous check does not apply;
+   !> this checks only that no deflate/zlib codec was attached.
+   subroutine expect_uncompressed_var(grpid, name, label)
+      use netcdf
+      integer, intent(in) :: grpid
+      character(len=*), intent(in) :: name, label
+      integer :: varid, shuffle, deflate, level
+
+      call nc_must(nf90_inq_varid(grpid, name, varid), 'inq_varid '//name)
+      call nc_must(nf90_inq_var_deflate(grpid, varid, shuffle, deflate, level), &
+                   'inq_var_deflate '//name)
+      if (deflate /= 0) call layout_fail(label, 'must be uncompressed')
+   end subroutine expect_uncompressed_var
 
    !> Report a layout assertion failure for the named variable and abort;
    !> `error stop` needs a constant code, so the diagnostic is written first.

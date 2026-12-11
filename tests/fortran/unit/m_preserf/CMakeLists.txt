@@ -87,9 +87,13 @@ endif()
 #                directories for the relative-path scenarios).
 set(_PRESERF_TEST_OUTPUT_ROOT "${CMAKE_CURRENT_BINARY_DIR}/test-output")
 
+#   SKIP      optional SKIP_REGULAR_EXPRESSION: when the run output matches,
+#             CTest records the test as skipped rather than passed/failed (used
+#             by capability-gated scenarios that self-detect an unsupported
+#             environment, e.g. a libnetcdf without the NCZarr codec plugins).
 function(preserf_scenario_test)
     set(options WORKDIR)
-    set(oneValueArgs NAME SCENARIO PASS)
+    set(oneValueArgs NAME SCENARIO PASS SKIP)
     set(multiValueArgs ENVIRONMENT EXTRA_DIRS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -131,6 +135,10 @@ function(preserf_scenario_test)
     if(ARG_ENVIRONMENT)
         set_tests_properties(preserf_fortran_${ARG_NAME} PROPERTIES
             ENVIRONMENT "${ARG_ENVIRONMENT}")
+    endif()
+    if(NOT ARG_SKIP STREQUAL "")
+        set_tests_properties(preserf_fortran_${ARG_NAME} PROPERTIES
+            SKIP_REGULAR_EXPRESSION "${ARG_SKIP}")
     endif()
 endfunction()
 
@@ -224,16 +232,35 @@ preserf_scenario_test(NAME compression_arg_wins SCENARIO compression
     PASS "preserf-fortran: compression OK"
     ENVIRONMENT "PRESERF_COMPRESSION=0")
 
-# Compression on the nczarr-v2 backend is rejected at initialization: NCZarr
-# deflate needs an HDF5 filter plugin that is not always present.
+# Compression on the nczarr-v2 backend (issue #111): the same store-wide
+# compression=1 fields as `compression`, written through backend='nczarr-v2'.
+# netcdf-c records the deflate request as the `zlib` Zarr codec in the array
+# metadata; the scenario asserts the chunked + compressed layout directly on
+# the .zarr store and round-trips the fields read-only. Needs the NCZarr codec
+# plugins (ADR 0014), which the pixi environment provides. The scenario probes
+# codec availability at runtime and prints a SKIP marker where it is missing
+# (e.g. the distro-apt libnetcdf on the non-GNU lane), so the assertion only
+# runs where it can be satisfied.
 preserf_scenario_test(NAME compression_nczarr SCENARIO compression-nczarr
-    PASS "compression is not supported with the 'nczarr-v2' backend")
+    PASS "preserf-fortran: compression-nczarr OK"
+    SKIP "compression-nczarr SKIP")
 
-# The guard checks the RESOLVED backend, so both knobs selected through the
-# environment (PRESERF_BACKEND + PRESERF_COMPRESSION) must abort the same way.
+# The same compression on nczarr-v2, but with both knobs selected through the
+# environment (PRESERF_BACKEND + PRESERF_COMPRESSION, no keyword arguments):
+# the resolved backend drives the compressed write path identically.
 preserf_scenario_test(NAME compression_nczarr_env SCENARIO compression-nczarr-env
-    PASS "compression is not supported with the 'nczarr-v2' backend"
+    PASS "preserf-fortran: compression-nczarr-env OK"
+    SKIP "compression-nczarr-env SKIP"
     ENVIRONMENT "PRESERF_BACKEND=nczarr-v2" "PRESERF_COMPRESSION=1")
+
+# The native Fortran reader's round-trip of a compressed nczarr-v2 store is
+# covered by the `compression_nczarr` scenario above, which writes the fields
+# and reads them back through `fs_read_field` in the same run. The separate
+# `read-compressed-nczarr` scenario (which opens an existing fcz.zarr store
+# read-only) is driven by the Python wire-compat test so the zlib-codec feature
+# round-trips through both the Python and the Fortran readers; it is not
+# registered as a standalone ctest because, by design, every ctest scenario
+# must run in isolation and this one reads a store another scenario wrote.
 
 # Issue #48: with no explicit backend= argument the backend is resolved from the
 # PRESERF_BACKEND env var. PRESERF_BACKEND=nczarr-v2 selects the NCZarr V2

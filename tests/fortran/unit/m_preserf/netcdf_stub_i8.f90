@@ -192,6 +192,15 @@ contains
       integer, intent(in) :: ncid, varid, shuffle, deflate, deflate_level
       nf90_def_var_deflate = NF90_NOERR
    end function nf90_def_var_deflate
+   integer function nf90_inq_var_deflate(ncid, varid, shuffle, deflate, &
+                                         deflate_level)
+      integer, intent(in) :: ncid, varid
+      integer, intent(out) :: shuffle, deflate, deflate_level
+      shuffle = 0
+      deflate = 1
+      deflate_level = 1
+      nf90_inq_var_deflate = NF90_NOERR
+   end function nf90_inq_var_deflate
    integer function nf90_inquire_attribute(grpid, varid, name, len, xtype)
       integer, intent(in) :: grpid, varid
       character(len=*), intent(in) :: name
