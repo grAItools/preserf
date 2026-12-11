@@ -1180,28 +1180,32 @@ def test_nczarr_compressed_init_rejects_unavailable_codec_preserves_target(
 def test_nczarr_compressed_init_surfaces_real_error_not_codec(
     tmp_path: Path, fortran_binary: Path
 ) -> None:
-    """An ordinary error during a compressed nczarr init is not blamed on the codec.
+    """A non-codec probe failure is classified as PROBE_ERROR, not blamed on the codec.
 
     Issue #111 / ADR 0014: the capability probe classifies its outcome, so a
-    failure that is NOT a missing codec (here, an output ``directory`` that is
-    actually a regular file, which fails directory creation) must surface the
-    real filesystem/netCDF error rather than the misleading "install the NCZarr
-    codec plugins" diagnostic. Driven through the ungated
-    ``init-compress-nczarr-direct`` scenario so it reaches the production path.
+    failure that is NOT a missing codec must surface as ``PROBE_ERROR`` (the
+    real cause) rather than the misleading "install the NCZarr codec plugins"
+    diagnostic. To drive that classification branch *deterministically and
+    independently of codec availability*, both the probe's temp base
+    (``TMPDIR``) and the output directory are pointed at a regular file: the
+    probe cannot create its temporary directory in either, so it returns
+    ``PROBE_ERROR`` and ``ppser_initialize`` emits its "could not verify
+    nczarr-v2 compression support" message — this happens before any codec
+    check, so the result is identical whether or not the codec is installed.
 
-    The probe now writes under the system-temp base, so ``TMPDIR`` is pointed at
-    the same regular file: the probe's temp base is then unusable and it falls
-    back to the (also-invalid) output directory, which fails directory creation
-    with the real filesystem error BEFORE any codec check. This keeps the test
-    deterministic whether or not the codec is installed — otherwise, in a
-    codec-absent environment, the probe (in a usable ``/tmp``) would report
-    UNAVAILABLE before the bad output directory was ever reached.
+    This genuinely guards the classification path: if the probe/classification
+    were removed, ``ppser_initialize`` would fall through to the real open on
+    the bad directory and die with "failed to create output directory" instead,
+    so the assertions below would fail. Driven through the ungated
+    ``init-compress-nczarr-direct`` scenario so it reaches the production path.
     """
     import os
 
     not_a_dir = tmp_path / "not_a_dir"
     not_a_dir.write_text("x")  # a regular file where a directory is expected
 
+    # Make both the probe's temp base and the output directory unusable, so the
+    # probe fails to create its temp dir and classifies PROBE_ERROR.
     env = {**os.environ, "TMPDIR": str(not_a_dir)}
     result = subprocess.run(
         [str(fortran_binary), str(not_a_dir), "init-compress-nczarr-direct"],
@@ -1213,15 +1217,16 @@ def test_nczarr_compressed_init_surfaces_real_error_not_codec(
     )
     combined = result.stdout + result.stderr
     assert result.returncode != 0, (
-        "compressed init should abort when its output directory is invalid\n"
+        "compressed init should abort when the capability probe cannot run\n"
         f"stdout: {result.stdout}\nstderr: {result.stderr}"
     )
-    # The real filesystem error, not the codec diagnostic.
+    # The classified PROBE_ERROR cause, NOT the codec diagnostic.
     assert "NCZarr deflate (zlib) codec" not in combined, (
-        f"an ordinary filesystem error must not be blamed on the codec:\n{combined}"
+        f"a non-codec probe failure must not be blamed on the codec:\n{combined}"
     )
-    assert "output directory" in combined or "mkdir" in combined.lower(), (
-        f"abort should surface the real directory-creation error; got:\n{combined}"
+    assert "could not verify nczarr-v2 compression support" in combined, (
+        "abort should surface the classified PROBE_ERROR (the probe could not "
+        f"run), proving the classification path ran; got:\n{combined}"
     )
 
 

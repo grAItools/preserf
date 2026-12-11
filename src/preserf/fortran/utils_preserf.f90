@@ -866,9 +866,17 @@ contains
       ! so a broken runtime does not truncate an existing target store, and only
       ! a genuine missing-codec verdict (not an unrelated filesystem error)
       ! yields the "install plugins" diagnostic.
+      !
+      ! A zero-length `directory` is excluded from the probe so it gets
+      ! `preserf_open_serializer`'s specific "nczarr-v2 backend requires a
+      ! non-empty directory" error rather than a generic probe failure — the
+      ! real open rejects it before writing, so there is no silent-uncompress
+      ! risk in skipping the probe for it. A blank-padded directory (len > 0)
+      ! still runs the probe, since the real open resolves it to the CWD and
+      ! writes there.
       ppser_deflate_level = ppser_resolve_compression(compression)
       if (ppser_deflate_level > 0 .and. eff_backend == 'nczarr-v2' .and. &
-          (eff_mode == 'w' .or. eff_mode == 'W')) then
+          (eff_mode == 'w' .or. eff_mode == 'W') .and. len(directory) /= 0) then
          block
             integer :: probe_outcome, probe_ncerr
             character(len=:), allocatable :: probe_where
@@ -1631,8 +1639,11 @@ contains
    !> the probe path never scales with the output directory's length. Only if
    !> that base is unusable (e.g. a full or unwritable `/tmp`) does it fall back
    !> to the output directory — resolved exactly as the real open resolves it
-   !> (`resolve_abs_dir(trim(...))`, mapping a blank value to the CWD) — so a
-   !> broken system-temp alone does not block a write the output directory would
+   !> (`resolve_abs_dir(trim(...))`, mapping a blank value to the CWD). The
+   !> fallback is fully tolerant: it mkdir -p's the parent directly (NOT via the
+   !> error-stopping `preserf_ensure_directory`) and simply reports `ok=.false.`
+   !> on any failure, so the probe never aborts from inside itself and a broken
+   !> system-temp alone does not block a write the output directory would
    !> accept. `ok` is `.false.` (and `tmpdir` unallocated) only when neither
    !> base can host the probe directory.
    subroutine preserf_make_probe_tmpdir(out_directory, tmpdir, ok)
@@ -1641,6 +1652,8 @@ contains
       logical, intent(out) :: ok
       character(len=:), allocatable :: base, abs_dir
       logical :: resolved
+      integer :: exitstat, cmdstat
+      character(len=256) :: cmdmsg
 
       ok = .false.
       call preserf_system_tmpdir(base)
@@ -1650,13 +1663,21 @@ contains
       end if
       if (ok) return
 
-      ! Fallback: the output directory, resolved the way the real open does.
+      ! Fallback: the output directory, resolved the way the real open does —
+      ! but done TOLERANTLY (never `error stop`) so the caller's probe keeps its
+      ! no-abort contract and returns a classified PRESERF_CODEC_PROBE_ERROR
+      ! rather than dying here with a generic message. Any failure just leaves
+      ! `ok = .false.`.
       if (len(out_directory) == 0) return
       call resolve_abs_dir(trim(out_directory), abs_dir, resolved)
       if (.not. resolved) return
       if (uri_unsafe_char(abs_dir) /= 0) return
-      ! mkdtemp needs the parent to exist; mirror the real write open's mkdir -p.
-      call preserf_ensure_directory(out_directory)
+      ! mkdtemp needs the parent to exist; mkdir -p it directly (NOT via the
+      ! error-stopping preserf_ensure_directory), tolerating a failure.
+      call execute_command_line( &
+         "mkdir -p -- '"//replace_single_quotes(trim(out_directory))//"'", &
+         wait=.true., exitstat=exitstat, cmdstat=cmdstat, cmdmsg=cmdmsg)
+      if (cmdstat /= 0 .or. exitstat /= 0) return
       call preserf_make_probe_dir(abs_dir, tmpdir, ok)
    end subroutine preserf_make_probe_tmpdir
 
