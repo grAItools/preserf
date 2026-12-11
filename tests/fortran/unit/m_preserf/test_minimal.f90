@@ -3818,7 +3818,7 @@ contains
 
    !> Gate a compression-nczarr scenario on the NCZarr deflate codec being
    !> usable in this runtime (ADR 0014), using the SAME capability probe the
-   !> production write path uses (`preserf_nczarr_deflate_works`). If the codec
+   !> production write path uses (`preserf_probe_nczarr_deflate`). If the codec
    !> works the scenario proceeds. If it does not, the behaviour depends on the
    !> `PRESERF_REQUIRE_NCZARR_CODEC` environment variable:
    !>
@@ -3829,14 +3829,35 @@ contains
    !>   * unset / `0` — the codec is optional (e.g. the distro-apt libnetcdf on
    !>     the non-GNU CI lane), so the scenario SKIPs (CTest matches the SKIP
    !>     marker via SKIP_REGULAR_EXPRESSION).
+   !>
+   !> A probe error unrelated to the codec (e.g. an unwritable output dir) is a
+   !> real test failure and aborts with the actual netCDF/operation diagnostic,
+   !> never the misleading "codec unavailable" message.
    subroutine gate_nczarr_codec(scenario_name, out_dir)
+      use netcdf, only: NF90_NOERR
       character(len=*), intent(in) :: scenario_name, out_dir
       character(len=16) :: req
-      integer :: stat
+      integer :: stat, probe_outcome, probe_ncerr
+      character(len=:), allocatable :: probe_where
       logical :: required
 
-      if (preserf_nczarr_deflate_works(out_dir)) return
+      call preserf_probe_nczarr_deflate(out_dir, probe_outcome, probe_ncerr, &
+                                        probe_where)
+      if (probe_outcome == PRESERF_CODEC_OK) return
 
+      if (probe_outcome == PRESERF_CODEC_PROBE_ERROR) then
+         ! Not a codec question — surface the actual failure.
+         if (probe_ncerr /= NF90_NOERR) then
+            call preserf_check_nf_with_msg(probe_ncerr, &
+                                           scenario_name//': '//probe_where)
+         else
+            write (*, '(a)') 'preserf-fortran: '//scenario_name// &
+               ' FAIL: compression probe error: '//trim(probe_where)
+            error stop 1
+         end if
+      end if
+
+      ! PRESERF_CODEC_UNAVAILABLE: skip, or fail when the codec is required.
       call get_environment_variable('PRESERF_REQUIRE_NCZARR_CODEC', req, &
                                     status=stat)
       required = (stat == 0 .and. len_trim(req) > 0 .and. &

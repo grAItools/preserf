@@ -46,6 +46,8 @@ module netcdf
    integer, parameter :: NF90_EINDEFINE = -6045
    integer, parameter :: NF90_ENOTATT = -6043
    integer, parameter :: NF90_ENOTVAR = -601314
+   integer, parameter :: NF90_EFILTER = -132
+   integer, parameter :: NF90_ENOFILTER = -136
    interface nf90_def_var
       module procedure def_var_scalar
       module procedure def_var_array

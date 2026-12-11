@@ -53,7 +53,7 @@ pointer serves writer and reader alike.
   backend=nczarr-v2` is replaced by a **capability-based** rejection: the
   blanket "not supported" guard is gone, but on a write-mode init with
   `compression>0` on `nczarr-v2`, `ppser_initialize` probes whether the deflate
-  codec actually takes effect (`preserf_nczarr_deflate_works`: write a tiny
+  codec actually takes effect (`preserf_probe_nczarr_deflate`: write a tiny
   deflated store, reopen, check the filter applied) _before any store is
   opened_, and aborts with a clear, context-carrying message if it does not.
   This narrows the rejection to the genuinely unsupported case — a runtime
@@ -62,6 +62,16 @@ pointer serves writer and reader alike.
   recent plugin-less netcdf-c would otherwise error only mid-write and an older
   one would silently drop the compression request entirely. The probe runs
   before the real open so a broken runtime never truncates an existing store.
+  Two properties keep the probe safe: (1) its store goes in a unique,
+  caller-owned directory created with POSIX `mkdtemp(3)` under the output
+  directory, so concurrent per-rank writers (the `mpi_rank` `_rank<n>` store
+  suffix) cannot collide on or delete each other's in-flight probe, and the
+  probe removes only the directory it created — never a pre-existing user path;
+  (2) the probe classifies its outcome (works / codec-unavailable /
+  other-error), so only a genuine filter-class failure (`NF90_ENOFILTER` /
+  `NF90_EFILTER`, or the deflate silently not applied) yields the "install
+  plugins" diagnostic — an unrelated error such as an unwritable output
+  directory is surfaced as its real netCDF/filesystem error instead.
 - The pixi environment floors `libnetcdf >= 4.10.1` (the first build shipping
   the codec plugins), floors `hdf5 >= 2` (to select the HDF5-2.x `libnetcdf`
   variant, matching the generation the lock already resolved), caps
